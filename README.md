@@ -1,5 +1,7 @@
 # boost
 
+![boost](assets/social-card.png)
+
 The gradient-boosting leaf/split primitive as one closed-form fold, on `apeiron::map::hashtrinity`.
 
 This is the single home of the code that used to exist twice:
