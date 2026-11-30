@@ -1,0 +1,22 @@
+[package]
+name = "boost"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "Apache-2.0"
+description = "The gradient-boosting leaf/split primitive as one x = B/U fold — the generalization of CatBoost/XGBoost/LightGBM's leaf-value Newton step (-Σgrad/(Σhess+λ)), standing on the shared table `apeiron::map::hashtrinity`, not a new histogram."
+keywords = ["gradient-boosting", "trees", "histogram", "trinity", "fold"]
+categories = ["algorithms", "data-structures"]
+
+[dependencies]
+# The histogram is the counter face in `apeiron::map::hashtrinity` (`accumulate`), keyed by bin id.
+# boost expresses the leaf/split closed form THROUGH it; it does not re-roll a Vec-based histogram.
+apeiron = { git = "https://github.com/webfold-ai/apeiron", rev = "b101b156b0924af19a8fd40dfcd5ab1ab7343ca6" }
+# A persistent work-stealing pool for the per-feature parallel sweep (bin_dataset_parallel,
+# best_feature_split): grow_tree calls best_feature_split at every tree node, and fresh OS threads per
+# call churn glibc malloc arenas (measured peak RSS 2.16 GB vs ~1.0 GB steady state on 1M x 100).
+rayon = "1.10"
+
+[lints.rust]
+missing_docs = "warn"

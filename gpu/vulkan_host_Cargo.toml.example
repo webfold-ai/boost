@@ -1,0 +1,8 @@
+[package]
+name = "spirv_test"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+shaderc = "0.8"
+ash = "0.38"

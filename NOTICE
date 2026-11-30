@@ -1,0 +1,9 @@
+boost
+Copyright 2026 TWN Group Pty Ltd
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+boost implements gradient-boosting formulas published by XGBoost (Apache-2.0), LightGBM (MIT) and CatBoost
+(Apache-2.0); it does not include code from those projects.
+
+Dependencies are fetched by Cargo under their own licences.
