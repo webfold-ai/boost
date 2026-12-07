@@ -1,14 +1,15 @@
 //! The model plan — the layer boost did not have: one [`Plan`] of defaults in
 //! [`crate::train_gbm`]'s own units, a seeded train/validation split, round-by-round training
 //! with early stopping, a small reproducible hyperparameter search over that split, and a
-//! per-feature importance read off a trained [`GbmModel`].
+//! per-feature split-count importance read off a trained [`GbmModel`].
 //!
 //! kumo-engine's plan (`packages/kumo-core/src/kumo_core/model_plan.py:1122-1134`) suggests a
 //! small set of experiments, searches every list field of the plan
 //! (`automl/optuna_searcher.py:22-42`), and prunes each trial by held-out score
 //! (`model_plan.py:1180-1185`); the functions here are boost's first take on the same three
-//! moves. Every default in [`Plan::suggest`] names the measured run it comes from (the example
-//! and its line in this repository) or the word unmeasured — none is invented.
+//! moves. Every default in [`Plan::suggest`] is the argument one example of this repository
+//! passes to [`crate::train_gbm`] — the example and its line are named; none was tuned or
+//! measured in this change, and none is invented.
 //!
 //! Nothing here re-implements a leaf or split step: each round goes through
 //! `crate::boost_round`, the exact recursion [`crate::train_gbm`] runs, so the leaf value stays
@@ -43,14 +44,14 @@ pub struct Plan {
 
 impl Plan {
     /// The suggested plan for `loss`, kumo-engine's `suggest_model_plan` move in
-    /// [`crate::train_gbm`]'s units. Every default below carries the measured run it comes from;
-    /// no field is unmeasured.
+    /// [`crate::train_gbm`]'s units. Every default below is the argument one example of this
+    /// repository passes to `train_gbm`; none was tuned or measured in this change.
     ///
-    /// - `Squared`: every field from the measured run `examples/clickbench.rs:66`
+    /// - `Squared`: every field from `examples/clickbench.rs:66`
     ///   — `train_gbm(&cols, &y, 256, 1.0, 0.0, 6, 1, 100, 0.3, Loss::Squared)`, the example's
     ///   held-out ClickBench regression fit.
-    /// - `Logistic`: every field from the measured run `examples/tabarena.rs:26` with
-    ///   `nb = 256` fixed at `examples/tabarena.rs:18` —
+    /// - `Logistic`: every field from `examples/tabarena.rs:26` with `nb = 256` fixed at
+    ///   `examples/tabarena.rs:18` —
     ///   `train_gbm(&trb, &ytr, nb, 1.0, 0.0, 6, 20, 300, 0.1, Loss::Logistic)`, the example's
     ///   OpenML arena suite fit.
     #[must_use]
@@ -458,20 +459,20 @@ pub fn search(
     Ok(SearchReport { best, trials })
 }
 
-/// Per-feature importance read off a trained model's stored splits. **What this computes,
-/// exactly:** `grow_tree` computes each split's gain while growing
+/// Per-feature split-count importance read off a trained model's stored splits. **What this
+/// computes, exactly:** `grow_tree` computes each split's gain while growing
 /// ([`crate::best_split_with_missing`], [`crate::LeafStat::gain_l1`]) but does not store it — a
 /// `TreeNode::Split` carries only `feature`/`bin`/`missing_goes_left`/children (in `grow_tree_h`
 /// the winner's gain is bound to `_gain` and dropped), and no per-node `(Σgrad, Σhess)` ledger
 /// survives in the model, so the training-time gain of a stored split is not recoverable from
 /// the model alone. What the stored tree does carry per split is which feature it cut. This
 /// returns, per feature, the number of splits grown on it — `1.0` per `TreeNode::Split` whose
-/// feature is `f`, summed over every tree — the "weight" importance XGBoost documents alongside
+/// feature is `f`, summed over every tree — the "weight" split-count importance XGBoost documents alongside
 /// gain. Length: one entry per feature that appears in any split (`max split feature + 1`); a
 /// model with no splits returns an empty vector. Cost: `O(total split nodes)`, one recursive
 /// walk per tree.
 #[must_use]
-pub fn gain_importance(model: &GbmModel) -> Vec<f64> {
+pub fn split_count_importance(model: &GbmModel) -> Vec<f64> {
     fn accumulate(node: &TreeNode, counts: &mut Vec<f64>) {
         match node {
             TreeNode::Leaf { .. } => {}
@@ -497,12 +498,12 @@ pub fn gain_importance(model: &GbmModel) -> Vec<f64> {
     counts
 }
 
-/// [`gain_importance`] divided by its sum — each feature's fraction of the total split mass. A
+/// [`split_count_importance`] divided by its sum — each feature's fraction of the total split mass. A
 /// zero sum (only possible with no splits at all, since every split contributes `1.0`) returns
 /// the same-shaped zero vector instead of dividing: never a `NaN` share.
 #[must_use]
-pub fn gain_importance_share(model: &GbmModel) -> Vec<f64> {
-    let importance = gain_importance(model);
+pub fn split_count_importance_share(model: &GbmModel) -> Vec<f64> {
+    let importance = split_count_importance(model);
     let total: f64 = importance.iter().sum();
     if total == 0.0 {
         return vec![0.0; importance.len()];
@@ -863,30 +864,30 @@ mod tests {
     }
 
     #[test]
-    fn gain_importance_of_a_one_split_tree_is_one_on_that_feature() {
+    fn split_count_importance_of_a_one_split_tree_is_one_on_that_feature() {
         // Feature 0 is constant (one bin everywhere), feature 1 separable: the root must split
-        // on feature 1 and nowhere else, so the one-split model's importance is [0, 1].
+        // on feature 1 and nowhere else, so the one-split model's split-count importance is [0, 1].
         let feature_bins = vec![vec![0, 0, 0, 0, 0, 0, 0, 0], vec![0, 0, 0, 0, 1, 1, 1, 1]];
         let (_, y) = separable();
         let model = crate::train_gbm(&feature_bins, &y, 2, 1.0, 0.0, 1, 1, 1, 0.3, Loss::Logistic);
-        let importance = gain_importance(&model);
+        let importance = split_count_importance(&model);
         assert_eq!(importance, vec![0.0, 1.0]);
-        let share = gain_importance_share(&model);
+        let share = split_count_importance_share(&model);
         assert_eq!(share, vec![0.0, 1.0], "the splitting feature's share is 1");
     }
 
     #[test]
-    fn no_split_model_gives_all_zero_importance_and_no_nan_share() {
+    fn no_split_model_gives_an_empty_split_count_importance_and_no_nan_share() {
         // A constant target: every round's root gain is 0, so every tree is a single leaf.
         let (train_bins, _) = separable();
         let y = vec![0.0; 8];
         let model = crate::train_gbm(&train_bins, &y, 2, 1.0, 0.0, 4, 1, 3, 0.1, Loss::Squared);
-        let importance = gain_importance(&model);
+        let importance = split_count_importance(&model);
         assert!(
             importance.is_empty(),
             "no split -> no feature entry, got {importance:?}"
         );
-        let share = gain_importance_share(&model);
+        let share = split_count_importance_share(&model);
         assert!(share.is_empty());
         assert!(share.iter().all(|v| !v.is_nan()), "no divide-by-zero NaN");
     }

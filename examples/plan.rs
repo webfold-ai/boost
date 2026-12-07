@@ -9,11 +9,11 @@
 //!
 //! Printed per dataset: the suggested plan ([`boost::Plan::suggest`]), the validation split
 //! sizes, the early-stopped run, the search report over a small space, and the top-ten
-//! importance shares.
+//! split-count importance shares.
 
 use boost::plan::{
-    Plan, SearchSpace, gain_importance, gain_importance_share, search, train_with_early_stopping,
-    validation_split,
+    Plan, SearchSpace, search, split_count_importance, split_count_importance_share,
+    train_with_early_stopping, validation_split,
 };
 use boost::{Loss, apply_quantile_edges, fit_quantile_edges};
 use std::fs;
@@ -138,11 +138,11 @@ fn run_plan(name: &str, d: &Dataset) {
         );
     }
 
-    let share = gain_importance_share(&stop.model);
-    let counts = gain_importance(&stop.model);
+    let share = split_count_importance_share(&stop.model);
+    let counts = split_count_importance(&stop.model);
     let mut ranked: Vec<(usize, f64)> = share.iter().copied().enumerate().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    println!("{name}: top-ten importance share (split-count share of the early-stopped model):");
+    println!("{name}: top-ten split-count importance share (of the early-stopped model):");
     for &(feature, s) in ranked.iter().take(10) {
         println!(
             "{name}:   feature {feature:3} share {:.4} ({} splits)",
