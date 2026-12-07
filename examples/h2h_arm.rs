@@ -18,6 +18,14 @@
 //! it with the same three columns as the kumo arm (`entity`, `anchor_time`,
 //! `prediction`).
 //!
+//! The as-of cut follows RelBench's read of each table: a row is in a table
+//! at a timestamp only when the table has no time column or its time is at
+//! or before it (the task SQL's `u.CreationDate <= t.timestamp`). Both the
+//! training rows and the scored rows keep only the entities that exist at
+//! their own anchor — without it the arm scores users created after the
+//! test timestamp, rows the label file does not carry, and the protocol's
+//! R-4 row check voids the comparison.
+//!
 //! The schema argument is the research worktree's YAML file; the parser below
 //! reads the subset those files use (2-space indent maps, `- ` lists of maps,
 //! flow lists, quoted or plain scalars, integer values, `#` comments). The
@@ -43,7 +51,7 @@ use std::time::Instant;
 use boost::plan::{self, EarlyStop, Plan, SearchSpace};
 use boost::pquery::{
     AnchorPlan, ColumnDef, ColumnKind, EdgeDef, Schema, SplitStage, TableData, TableDef, Tables,
-    anchors, parse, training_table,
+    TrainingTable, anchors, parse, training_table,
 };
 use boost::{Loss, apply_quantile_edges, fit_quantile_edges};
 
@@ -576,6 +584,45 @@ fn load_all(schema: &Schema, data_dir: &Path) -> Vec<LoadedTable> {
     loaded
 }
 
+/// The as-of cut, RelBench's rule: a row is in a table at a timestamp only
+/// when the table has no time column or its time is at or before it (the
+/// task SQL's `u.CreationDate <= t.timestamp`). Keep the training-table rows
+/// whose entity exists at the row's own anchor; an untimed entity table
+/// keeps every row.
+fn asof_table(tt: TrainingTable, times: Option<&[i64]>) -> TrainingTable {
+    let Some(times) = times else {
+        return tt;
+    };
+    let keep: Vec<usize> = (0..tt.n_rows())
+        .filter(|&r| {
+            let dense = usize::try_from(tt.entities[r]).expect("entity key fits usize");
+            times[dense] <= tt.anchors[r]
+        })
+        .collect();
+    if keep.len() == tt.n_rows() {
+        return tt;
+    }
+    let TrainingTable {
+        columns,
+        y,
+        feature_names,
+        stage,
+        entities,
+        anchors,
+    } = tt;
+    TrainingTable {
+        columns: columns
+            .iter()
+            .map(|col| keep.iter().map(|&r| col[r]).collect())
+            .collect(),
+        y: keep.iter().map(|&r| y[r]).collect(),
+        feature_names,
+        stage: keep.iter().map(|&r| stage[r]).collect(),
+        entities: keep.iter().map(|&r| entities[r]).collect(),
+        anchors: keep.iter().map(|&r| anchors[r]).collect(),
+    }
+}
+
 // ─── Environment readings ───────────────────────────────────────────────────────
 
 fn load1() -> f64 {
@@ -779,13 +826,23 @@ fn main() {
     );
 
     // ingest + train_table: the link store build lives inside training_table.
+    let eti = schema
+        .table_index(&spec.entity_table)
+        .unwrap_or_else(|| panic!("schema: no entity table {}", spec.entity_table));
     let t = Instant::now();
     let tables = Tables {
         tables: loaded.iter().map(|l| l.data.clone()).collect(),
     };
-    let tt =
+    let tt_raw =
         training_table(&schema, &tables, &query, &plan_a).expect("the training table must build");
+    let n_raw = tt_raw.n_rows();
+    let tt = asof_table(tt_raw, loaded[eti].data.times.as_deref());
     stage("train_table", t.elapsed());
+    println!(
+        "ASOF_CUT training {}/{} rows kept (entity time at or before its anchor)",
+        tt.n_rows(),
+        n_raw
+    );
     let train_table_s = t.elapsed().as_secs_f64();
 
     let n_stage = |s: SplitStage| tt.stage.iter().filter(|&&v| v == s).count();
@@ -899,12 +956,13 @@ fn main() {
         "EARLY_STOP best_round {best_round} best_score {best_score:.6} rounds_run {rounds_run}"
     );
 
-    // score (untimed, outside the protocol's boundary): the entities at the
-    // test timestamp, features through the same training_table machinery,
-    // labels ignored — the pinned task files hold the truth. The scoring
-    // table's feature columns come in the same order as the training table's,
-    // so the training edges bin them. The spacing puts the next anchor past
-    // the last event, so the scoring table holds the test anchor only.
+    // score (untimed, outside the protocol's boundary): the entities that
+    // exist at the test timestamp (the as-of cut keeps them — the same rule
+    // as above), features through the same training_table machinery, labels
+    // ignored — the pinned task files hold the truth. The scoring table's
+    // feature columns come in the same order as the training table's, so the
+    // training edges bin them. The spacing puts the next anchor past the
+    // last event, so the scoring table holds the test anchor only.
     let t = Instant::now();
     let score_spacing = (last_time - spec.test_ts).saturating_add(DAY);
     let score_plan = AnchorPlan {
@@ -916,9 +974,13 @@ fn main() {
     };
     let score_tt = training_table(&schema, &tables, &query, &score_plan)
         .expect("the scoring table must build");
-    let eti = schema
-        .table_index(&spec.entity_table)
-        .unwrap_or_else(|| panic!("schema: no entity table {}", spec.entity_table));
+    let n_raw = score_tt.n_rows();
+    let score_tt = asof_table(score_tt, loaded[eti].data.times.as_deref());
+    println!(
+        "ASOF_CUT scoring {}/{} rows kept (entity time at or before the test anchor)",
+        score_tt.n_rows(),
+        n_raw
+    );
     let raw_keys = &loaded[eti].raw_keys;
     assert_eq!(
         score_tt.columns.len(),
