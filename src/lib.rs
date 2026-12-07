@@ -90,6 +90,7 @@
 use apeiron::map::hashtrinity::{Monoid, Regen, Table};
 
 pub mod quant;
+pub mod plan;
 
 pub mod pquery;
 
