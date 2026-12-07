@@ -91,6 +91,8 @@ use apeiron::map::hashtrinity::{Monoid, Regen, Table};
 
 pub mod quant;
 
+pub mod pquery;
+
 /// The per-row/per-bin `(Σgrad, Σhess)` ledger — a leaf's accumulated first- and second-order
 /// statistics. A commutative [`Monoid`]: folding rows in any order (any thread, any schedule)
 /// lands the same ledger — the streaming law's "certify once, read at any schedule"
