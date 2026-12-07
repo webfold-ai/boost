@@ -1,13 +1,14 @@
 //! The model plan — the layer boost did not have: one [`Plan`] of defaults in
 //! [`crate::train_gbm`]'s own units, a seeded train/validation split, round-by-round training
-//! with early stopping, a small reproducible hyperparameter search over that split, and a
+//! that stops once more than `patience` consecutive rounds have passed without a strictly
+//! better score, a small reproducible hyperparameter search over that split, and a
 //! per-feature split-count importance read off a trained [`GbmModel`].
 //!
 //! kumo-engine's plan (`packages/kumo-core/src/kumo_core/model_plan.py:1122-1134`) suggests a
 //! small set of experiments, searches every list field of the plan
-//! (`automl/optuna_searcher.py:22-42`), and prunes each trial by held-out score
-//! (`model_plan.py:1180-1185`); the functions here are boost's first take on the same three
-//! moves. Every default in [`Plan::suggest`] is the argument one example of this repository
+//! (`packages/kumo-core/src/kumo_core/automl/optuna_searcher.py:22-42`), and prunes each
+//! trial by held-out score (`packages/kumo-core/src/kumo_core/model_plan.py:1180-1185`); the
+//! functions here are boost's first take on the same three moves. Every default in [`Plan::suggest`] is the argument one example of this repository
 //! passes to [`crate::train_gbm`] — the example and its line are named; none was tuned or
 //! measured in this change, and none is invented.
 //!
@@ -116,6 +117,16 @@ pub enum PlanError {
     NoRounds,
     /// The search space's product is empty (some list is empty) — no trial, no best.
     EmptySearchSpace,
+    /// A held-out score came out not finite — a NaN validation target, or a squared error
+    /// whose sum overflows to infinity. No round can score strictly better than the initial
+    /// `+∞` against such a score, so the run is rejected here instead of coming back as
+    /// `best_round 0`, `best_score +∞` and a model with no tree.
+    NonFiniteHoldoutScore {
+        /// The 1-based round whose held-out score was not finite.
+        round: u32,
+        /// The score itself (`NaN`, or an infinity).
+        score: f64,
+    },
 }
 
 impl fmt::Display for PlanError {
@@ -146,6 +157,9 @@ impl fmt::Display for PlanError {
             PlanError::NoRounds => write!(f, "n_rounds is 0 — no round to train"),
             PlanError::EmptySearchSpace => {
                 write!(f, "search space product is empty (a list is empty)")
+            }
+            PlanError::NonFiniteHoldoutScore { round, score } => {
+                write!(f, "held-out score at round {round} is not finite: {score}")
             }
         }
     }
@@ -215,7 +229,9 @@ pub struct EarlyStop {
     /// The ensemble at the best round — `learning_rate`-scaled trees plus the base score,
     /// prediction-ready like any [`GbmModel`].
     pub model: GbmModel,
-    /// The 1-based round whose held-out score was best (`≥ 1` whenever any round ran).
+    /// The 1-based round whose held-out score was best. Always `≥ 1`: a run whose held-out
+    /// score is ever not finite is rejected ([`PlanError::NonFiniteHoldoutScore`]), and round
+    /// 1's finite score always beats the initial `+∞`, so some round is always best.
     pub best_round: u32,
     /// That round's held-out score — mean log-loss under [`Loss::Logistic`], RMSE under
     /// [`Loss::Squared`] (the same numbers [`train_with_early_stopping`]'s doc lists).
@@ -282,7 +298,10 @@ fn rmse(model: &GbmModel, bins: &[Vec<u32>], y: &[f64]) -> f64 {
 ///
 /// Errors: empty train targets, an empty validation set, a bins column whose row count does not
 /// match its targets (training or validation — [`PlanError::ShapeMismatch`]), more rows than
-/// `u32::MAX`, or `plan.n_rounds == 0`.
+/// `u32::MAX`, `plan.n_rounds == 0`, or a held-out score that is not finite
+/// ([`PlanError::NonFiniteHoldoutScore`] — a NaN validation target, or a squared error that
+/// overflows; no round can be best against such a score, so the run is rejected rather than
+/// returned as round 0).
 ///
 /// Cost: per round one `grow_tree` over the train rows (the crate's own cost) plus one held-out
 /// forward pass over all trees so far — `O(n_valid · n_features)` bin gathers and
@@ -353,11 +372,16 @@ pub fn train_with_early_stopping(
             Loss::Logistic => log_loss(&partial, valid_bins, valid_y),
             Loss::Squared => rmse(&partial, valid_bins, valid_y),
         };
+        if !score.is_finite() {
+            return Err(PlanError::NonFiniteHoldoutScore { round, score });
+        }
         if score < best_score {
             best_score = score;
             best_round = round;
             rounds_without_improvement = 0;
         } else {
+            // Not strictly better than the best so far: one more consecutive round without
+            // improvement; more than `patience` of those in a row stops the run.
             rounds_without_improvement += 1;
             if rounds_without_improvement > patience {
                 break;
@@ -411,8 +435,10 @@ pub struct SearchReport {
 /// bounds the cost through the list sizes**: the trial count is the product of the four list
 /// lengths, and each trial trains up to its own `n_rounds` (early stopping may cut that short).
 ///
-/// Errors: [`train_with_early_stopping`]'s (checked once per trial, propagated), plus an empty
-/// product — any [`SearchSpace`] list empty ([`PlanError::EmptySearchSpace`]).
+/// Errors: [`train_with_early_stopping`]'s, checked once per trial and propagated — a trial
+/// whose held-out score is not finite fails the whole search
+/// ([`PlanError::NonFiniteHoldoutScore`]) — plus an empty product — any [`SearchSpace`] list
+/// empty ([`PlanError::EmptySearchSpace`]).
 pub fn search(
     feature_bins: &[Vec<u32>],
     y: &[f64],
@@ -593,6 +619,36 @@ mod tests {
         assert_eq!(stop.rounds_run, 2);
         assert_eq!(stop.best_round, 1);
         assert_eq!(stop.model.trees.len(), 1);
+    }
+
+    #[test]
+    fn a_nan_validation_target_is_rejected_with_no_model() {
+        // One NaN validation target poisons the held-out RMSE: no round can ever score
+        // strictly better than the initial +inf, so the run must be rejected instead of
+        // coming back as best_round 0, best_score +inf and a model with no tree.
+        let (train_bins, y) = separable();
+        let valid_bins = train_bins.clone();
+        let mut valid_y = y.clone();
+        valid_y[3] = f64::NAN;
+        let err = train_with_early_stopping(
+            &train_bins,
+            &y,
+            &small_plan(5),
+            Loss::Squared,
+            (&valid_bins, &valid_y),
+            1,
+        )
+        .expect_err("a NaN validation target must be an error, not a treeless model");
+        match err {
+            PlanError::NonFiniteHoldoutScore { round, score } => {
+                assert_eq!(round, 1);
+                assert!(
+                    score.is_nan(),
+                    "the score must be the NaN the loss produced"
+                );
+            }
+            other => panic!("expected NonFiniteHoldoutScore, got {other:?}"),
+        }
     }
 
     #[test]

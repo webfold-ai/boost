@@ -1,6 +1,7 @@
 //! The model plan on a real arena task. Reads the `.bin` export `examples/arena.rs` reads (the
-//! same format, the same loader; the datasets are NOT part of this repository — running this
-//! needs the exported arena files, and a missing file is skipped with a note, not a panic).
+//! same format; the datasets are NOT part of this repository — running this needs the exported
+//! arena files, and a file that is missing or truncated makes the example print which file and
+//! what is missing and exit with a nonzero code).
 //! The example's own validation set is carved out of the train rows with
 //! [`boost::validation_split`] (the format's separate test half is not needed here), both sides
 //! binned against train-fit edges exactly as `examples/arena.rs` does. Binary tasks train
@@ -18,34 +19,74 @@ use boost::plan::{
 use boost::{Loss, apply_quantile_edges, fit_quantile_edges};
 use std::fs;
 
-fn read_f64(buf: &[u8], off: &mut usize, n: usize) -> Vec<f64> {
+/// Read `n` little-endian `f64`s at `*off`, advancing `*off` past them. The region is
+/// bounds-checked before any `buf[s..s + 8]` slice: a file that ends inside it is a short-file
+/// error naming the file and the missing bytes, never a panic.
+fn read_f64(
+    buf: &[u8],
+    off: &mut usize,
+    n: usize,
+    path: &str,
+    what: &str,
+) -> Result<Vec<f64>, String> {
+    let need_bytes = n.checked_mul(8).ok_or_else(|| unsizable(path, what))?;
+    let end = (*off)
+        .checked_add(need_bytes)
+        .ok_or_else(|| unsizable(path, what))?;
+    if end > buf.len() {
+        return Err(format!(
+            "{path} ends inside {what}: needs bytes {}..{} but the file is only {} bytes",
+            *off,
+            end,
+            buf.len()
+        ));
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let s = *off + i * 8;
         out.push(f64::from_le_bytes(buf[s..s + 8].try_into().unwrap()));
     }
-    *off += n * 8;
-    out
+    *off = end;
+    Ok(out)
 }
 
-/// The train half of the `.bin` format — `u32` feature count, `u32` train-row count, the train
-/// features row-major, the train targets. (The format then carries the test half; this example
-/// carves its validation out of the train rows, so the test half is never read.)
+/// The error text for a region whose byte count cannot even be sized (`usize` overflow from a
+/// hostile header) — no real file hits it, but it is an `Err`, never a panic.
+fn unsizable(path: &str, what: &str) -> String {
+    format!("{path} ends inside {what}: the region is too large to size")
+}
+
+/// The train half of the `.bin` format. The 12-byte header is three `u32`s — feature count,
+/// train-row count, test-row count (`examples/arena.rs:38-41`) — and the body starts at byte
+/// 12: the train features row-major, then the train targets. (The format then carries the
+/// test half; this example carves its validation out of the train rows, so the test half is
+/// never read.)
+#[derive(Debug)]
 struct Dataset {
     xtr: Vec<Vec<f64>>, // column-major: xtr[j][row]
     ytr: Vec<f64>,
 }
 
-fn load(buf: &[u8]) -> Dataset {
+/// Parse one `.bin` buffer; `path` rides along only for the error texts. A buffer shorter
+/// than the 12-byte header, or one that ends inside the features or the targets, is an `Err`
+/// naming the file and the missing bytes — never a panic.
+fn load(path: &str, buf: &[u8]) -> Result<Dataset, String> {
+    if buf.len() < 12 {
+        return Err(format!(
+            "{path} is {} bytes, shorter than the 12-byte header (u32 feature count, u32 train-row count, u32 test-row count)",
+            buf.len()
+        ));
+    }
     let f = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     let ntr = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
     let mut off = 12;
-    let xtr_flat = read_f64(buf, &mut off, ntr * f); // row-major, as written by export_arena.py
-    let ytr = read_f64(buf, &mut off, ntr);
+    // xtr_flat is row-major, as written by export_arena.py.
+    let xtr_flat = read_f64(buf, &mut off, ntr * f, path, "the train features")?;
+    let ytr = read_f64(buf, &mut off, ntr, path, "the train targets")?;
     let xtr = (0..f)
         .map(|j| (0..ntr).map(|r| xtr_flat[r * f + j]).collect())
         .collect();
-    Dataset { xtr, ytr }
+    Ok(Dataset { xtr, ytr })
 }
 
 const SPLIT_SEED: u64 = 0;
@@ -173,15 +214,17 @@ fn main() {
         let buf = match fs::read(&path) {
             Ok(buf) => buf,
             Err(e) => {
-                eprintln!("skipping {nm}: cannot read {path}: {e}");
-                continue;
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(1);
             }
         };
-        if buf.len() < 12 {
-            eprintln!("skipping {nm}: {path} is shorter than the 12-byte header");
-            continue;
-        }
-        let d = load(&buf);
+        let d = match load(&path, &buf) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
         let n_classes = {
             let mut classes: Vec<i64> = d.ytr.iter().map(|&y| y.round() as i64).collect();
             classes.sort_unstable();
@@ -195,4 +238,51 @@ fn main() {
         run_plan(nm, &d);
     }
     println!("ALLDONE");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes of one whole `.bin` file: 1 feature, 2 train rows, 0 test rows, then the train
+    /// features row-major and the train targets.
+    fn whole_file() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for v in [1.0f64, 2.0, 0.0, 1.0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn a_whole_file_loads() {
+        let d = load("whole.bin", &whole_file()).expect("header plus body");
+        assert_eq!(d.xtr, vec![vec![1.0, 2.0]], "column-major: xtr[j][row]");
+        assert_eq!(d.ytr, vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_header_without_a_body_is_an_error_naming_the_file() {
+        let header: Vec<u8> = whole_file()[..12].to_vec();
+        let err = load("header-only.bin", &header).expect_err("no body after the header");
+        assert!(
+            err.contains("header-only.bin") && err.contains("train features"),
+            "error must name the file and the missing region: {err}"
+        );
+    }
+
+    #[test]
+    fn a_file_cut_inside_a_column_is_an_error_naming_the_file() {
+        // 12 header bytes, one full f64, then 4 bytes of the next: the train-features region
+        // (bytes 12..28) is cut in the middle.
+        let cut: Vec<u8> = whole_file()[..12 + 8 + 4].to_vec();
+        let err = load("cut.bin", &cut).expect_err("the buffer ends inside a column");
+        assert!(
+            err.contains("cut.bin") && err.contains("train features"),
+            "error must name the file and the missing region: {err}"
+        );
+    }
 }
