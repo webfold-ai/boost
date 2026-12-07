@@ -23,5 +23,12 @@ apeiron = { git = "https://github.com/webfold-ai/apeiron", rev = "0e0795d3fd1d28
 # call churn glibc malloc arenas (measured peak RSS 2.16 GB vs ~1.0 GB steady state on 1M x 100).
 rayon = "1.10"
 
+[dev-dependencies]
+# The X-kumo-h2h-001 arm example reads and writes the parquet files the two
+# arms share (rel-stack's db tables, the predictions file); snappy for the
+# dataset files' compression. No arrow: the columns are read as raw typed
+# values. Example-only — the library keeps its own dependencies.
+parquet = { version = "58", default-features = false, features = ["snap"] }
+
 [lints.rust]
 missing_docs = "warn"
