@@ -22,7 +22,11 @@
 //! query); the features are the entity's own numeric columns (taken as-is, static in this
 //! slice) and, for every edge pointing at the entity table, backward-window count/sum/avg/min/max
 //! aggregates over each numeric child column under the fixed windows of this slice: all
-//! history, 90 days, 30 days and 7 days.
+//! history, 90 days, 30 days and 7 days. [`FeatureSet`] gates this first pair of families
+//! and four more — per-edge row counts, the entity's age at the anchor, per-edge recency,
+//! and two-hop path aggregates through the child rows — behind
+//! [`training_table_with`]; the plain [`training_table`] runs the default, the two
+//! original families.
 //!
 //! Windows are computed through the link store: one `apeiron::map::hashtrinity::Links` per
 //! edge into the entity table, each window's rows cut out by `Links::window` at the anchor
@@ -321,8 +325,9 @@ fn resolve_condition<'a>(
     })
 }
 
-/// A row-level feature: the entity's own column value, or a backward-window aggregate over one
-/// edge's child rows.
+/// A row-level feature: the entity's own column value, a backward-window aggregate over one
+/// edge's child rows, or one of the gated families' values (the path family's columns are
+/// filled by the per-anchor pass, not here).
 enum FeatureSource {
     /// The entity's own numeric column, taken as-is (static in this slice).
     Entity { data_col: usize },
@@ -334,11 +339,40 @@ enum FeatureSource {
         back: Option<i64>,
         agg: WinAgg,
     },
+    /// The number of the edge's child rows inside the window; no child column is read.
+    EdgeRows { slot: usize, back: Option<i64> },
+    /// The entity's age at the anchor, `(a - entity time) / 86400`.
+    Age,
+    /// Days since the latest (`latest`) or earliest child row at or before the anchor, all
+    /// history; `-1.0` when there is none.
+    Recency { slot: usize, latest: bool },
+    /// A two-hop path column, filled by the per-anchor pass over the grandchild table.
+    Path,
 }
 
 struct FeatureSpec {
     name: String,
     source: FeatureSource,
+}
+
+/// One window of one two-hop path pair: the look-back, the window's rows_count column
+/// (also the first-touch marker the min/max accumulations read), and the aggregate
+/// columns as `(aggregate, numeric grandchild column, output column)` triples.
+struct PathWindow {
+    back: Option<i64>,
+    rows_fi: usize,
+    aggs: Vec<(WinAgg, usize, usize)>,
+}
+
+/// One two-hop path pair: a grandchild table reached through its edge `gei` into the
+/// child table of needed slot `c_slot`, with one [`PathWindow`] per backward window and
+/// the `(rows_count, sum, avg)` output columns the avg fixup reads.
+struct PathPair {
+    g_table: usize,
+    gei: usize,
+    c_slot: usize,
+    windows: Vec<PathWindow>,
+    fixups: Vec<(usize, usize, usize)>,
 }
 
 /// Check one table's data against its definition: row counts agree across times, keys, columns
@@ -492,6 +526,42 @@ fn eval_condition(
     aggregate_links(links, parent, lo, hi, values)
 }
 
+/// Which feature families the builder emits. The default is the pair the slice started
+/// with — the entity's own columns and the per-edge window aggregates; the four added
+/// families are opt-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureSet {
+    /// The entity table's own numeric columns, taken as-is.
+    pub entity: bool,
+    /// Per edge into the entity table: the five window aggregates over each numeric child
+    /// column.
+    pub child: bool,
+    /// Per edge into the entity table: the number of child rows inside each window.
+    pub child_rows: bool,
+    /// One column: the entity's age at the anchor, `(a - entity time) / 86400`.
+    pub age: bool,
+    /// Per edge into the entity table: the days since the latest and earliest child row,
+    /// over all history, `-1.0` when there is none at or before the anchor.
+    pub recency: bool,
+    /// Per pair of edges (grandchild -> child -> entity) and window: the grandchild row
+    /// count and the five aggregates over each numeric grandchild column, attributed to
+    /// the entity owning the child row.
+    pub path: bool,
+}
+
+impl Default for FeatureSet {
+    fn default() -> Self {
+        Self {
+            entity: true,
+            child: true,
+            child_rows: false,
+            age: false,
+            recency: false,
+            path: false,
+        }
+    }
+}
+
 /// The labelled training table one query denotes: one row per (entity, anchor) that passes the
 /// entity filter.
 ///
@@ -516,6 +586,43 @@ pub fn training_table(
     tables: &Tables,
     query: &PredictiveQuery,
     plan: &AnchorPlan,
+) -> Result<TrainingTable, QueryError> {
+    training_table_with(schema, tables, query, plan, &FeatureSet::default())
+}
+
+/// [`training_table`] with a [`FeatureSet`]: the same rows, labels and stages, with the
+/// feature families a flag switches on added to (or dropped from) the output. Families
+/// emit in `entity, child, child_rows, age, recency, path` order, each only when its flag
+/// is on, all at the anchor like the rest of the builder's windows (`lo < t <= a`).
+///
+/// `child_rows` adds, per edge into the entity table, the number of child rows inside each
+/// window (`<child>.rows_count_<window>`) — the count a child table without numeric
+/// columns is missing from the `child` family. `age` adds one column, the entity's age at
+/// the anchor in days (`<entity>_age_days`). `recency` adds, per edge, the days since the
+/// latest and earliest child row over all history
+/// (`<child>.since_last_days`, `<child>.since_first_days`), `-1.0` when the entity has no
+/// child row at or before the anchor. `path` adds, per pair of edges (grandchild `g` with
+/// a foreign key into child `c`, `c` with a foreign key into the entity table) and window,
+/// the grandchild row count and the five aggregates over each numeric grandchild column
+/// (`<g>.via_<c>.rows_count_<window>`, `<g>.via_<c>.<column>_<agg>_<window>`), attributed
+/// to the entity owning the child row: a grandchild row counts when its time is inside the
+/// window and its child row's time is at or before the anchor. A grandchild edge whose
+/// child table is untimed, or whose child table has no edge into the entity table, is
+/// skipped.
+///
+/// A switched-on family whose tables need their times — `child`, `child_rows` and
+/// `recency` the child tables', `age` the entity table's, `path` the grandchild tables' —
+/// returns [`QueryError::MissingTimeColumn`] for the first untimed one, the same error the
+/// builder has always returned.
+///
+/// All of [`training_table`]'s documentation applies unchanged: the errors, the row
+/// order, the anchor plan, the label, the windows.
+pub fn training_table_with(
+    schema: &Schema,
+    tables: &Tables,
+    query: &PredictiveQuery,
+    plan: &AnchorPlan,
+    features: &FeatureSet,
 ) -> Result<TrainingTable, QueryError> {
     if plan.spacing <= 0 {
         return Err(QueryError::BadAnchorPlan {
@@ -564,12 +671,14 @@ pub fn training_table(
     // read rows that did not exist at the anchor.
     let mut needed: Vec<(usize, usize)> = Vec::new(); // (edge index, child table index)
     let mut specs: Vec<FeatureSpec> = Vec::new();
-    for (pos, &col) in schema.numeric_columns(eti).iter().enumerate() {
-        let col_name = &schema.tables[eti].columns[col].name;
-        specs.push(FeatureSpec {
-            name: format!("{entity_name}.{col_name}"),
-            source: FeatureSource::Entity { data_col: pos },
-        });
+    if features.entity {
+        for (pos, &col) in schema.numeric_columns(eti).iter().enumerate() {
+            let col_name = &schema.tables[eti].columns[col].name;
+            specs.push(FeatureSpec {
+                name: format!("{entity_name}.{col_name}"),
+                source: FeatureSource::Entity { data_col: pos },
+            });
+        }
     }
     for (ei, edge) in schema.edges.iter().enumerate() {
         if edge.dst_table != entity_name {
@@ -584,13 +693,18 @@ pub fn training_table(
                 ),
             })?;
         check_shape(schema, tables, cti)?;
-        if tables.tables[cti].times.is_none() {
+        if (features.child || features.child_rows || features.recency)
+            && tables.tables[cti].times.is_none()
+        {
             return Err(QueryError::MissingTimeColumn {
                 table: schema.tables[cti].name.clone(),
             });
         }
         let slot = needed.len();
         needed.push((ei, cti));
+        if !features.child {
+            continue;
+        }
         let child_name = &schema.tables[cti].name;
         let ncols: Vec<&str> = schema
             .numeric_columns(cti)
@@ -610,6 +724,127 @@ pub fn training_table(
                         },
                     });
                 }
+            }
+        }
+    }
+
+    // The added families, in emission order after `entity` and `child`: per-edge row
+    // counts, the entity's age, per-edge recency, then the two-hop paths. The path
+    // columns are placeholders until the per-anchor pass below the row loop fills them.
+    if features.child_rows {
+        for (slot, &(_, cti)) in needed.iter().enumerate() {
+            let child_name = &schema.tables[cti].name;
+            for (wname, back) in BACKWARD_WINDOWS {
+                specs.push(FeatureSpec {
+                    name: format!("{child_name}.rows_count_{wname}"),
+                    source: FeatureSource::EdgeRows { slot, back },
+                });
+            }
+        }
+    }
+    if features.age {
+        if etd.times.is_none() {
+            return Err(QueryError::MissingTimeColumn {
+                table: entity_name.to_string(),
+            });
+        }
+        specs.push(FeatureSpec {
+            name: format!("{entity_name}_age_days"),
+            source: FeatureSource::Age,
+        });
+    }
+    if features.recency {
+        for (slot, &(_, cti)) in needed.iter().enumerate() {
+            let child_name = &schema.tables[cti].name;
+            for (latest, suffix) in [(true, "since_last_days"), (false, "since_first_days")] {
+                specs.push(FeatureSpec {
+                    name: format!("{child_name}.{suffix}"),
+                    source: FeatureSource::Recency { slot, latest },
+                });
+            }
+        }
+    }
+    let mut path_pairs: Vec<PathPair> = Vec::new();
+    if features.path {
+        for (slot, &(_, cti)) in needed.iter().enumerate() {
+            // The path window cuts grandchild rows off at the anchor through the child
+            // row's time, so an untimed child table skips the pair.
+            if tables.tables[cti].times.is_none() {
+                continue;
+            }
+            let c_name = schema.tables[cti].name.as_str();
+            for (gei, gedge) in schema.edges.iter().enumerate() {
+                if gedge.dst_table != c_name {
+                    continue;
+                }
+                let gti = schema
+                    .table_index(&gedge.src_table)
+                    .ok_or_else(|| QueryError::BadSchema {
+                        reason: format!(
+                            "edge {gei} references the unknown table '{}'",
+                            gedge.src_table
+                        ),
+                    })?;
+                check_shape(schema, tables, gti)?;
+                if tables.tables[gti].times.is_none() {
+                    return Err(QueryError::MissingTimeColumn {
+                        table: schema.tables[gti].name.clone(),
+                    });
+                }
+                let g_name = &schema.tables[gti].name;
+                let g_ncols: Vec<&str> = schema
+                    .numeric_columns(gti)
+                    .iter()
+                    .map(|&c| schema.tables[gti].columns[c].name.as_str())
+                    .collect();
+                let mut windows: Vec<PathWindow> = Vec::new();
+                let mut fixups: Vec<(usize, usize, usize)> = Vec::new();
+                for (wname, back) in BACKWARD_WINDOWS {
+                    let rows_fi = specs.len();
+                    specs.push(FeatureSpec {
+                        name: format!("{g_name}.via_{c_name}.rows_count_{wname}"),
+                        source: FeatureSource::Path,
+                    });
+                    let mut aggs: Vec<(WinAgg, usize, usize)> = Vec::new();
+                    for (dc, col_name) in g_ncols.iter().enumerate() {
+                        let mut sum_fi = None;
+                        let mut avg_fi = None;
+                        for agg in WinAgg::ALL {
+                            let fi = specs.len();
+                            specs.push(FeatureSpec {
+                                name: format!(
+                                    "{g_name}.via_{c_name}.{col_name}_{}_{}",
+                                    agg.name(),
+                                    wname
+                                ),
+                                source: FeatureSource::Path,
+                            });
+                            match agg {
+                                WinAgg::Sum => sum_fi = Some(fi),
+                                WinAgg::Avg => avg_fi = Some(fi),
+                                _ => {}
+                            }
+                            aggs.push((agg, dc, fi));
+                        }
+                        fixups.push((
+                            rows_fi,
+                            sum_fi.expect("the sum column was just built"),
+                            avg_fi.expect("the avg column was just built"),
+                        ));
+                    }
+                    windows.push(PathWindow {
+                        back,
+                        rows_fi,
+                        aggs,
+                    });
+                }
+                path_pairs.push(PathPair {
+                    g_table: gti,
+                    gei,
+                    c_slot: slot,
+                    windows,
+                    fixups,
+                });
             }
         }
     }
@@ -682,6 +917,20 @@ pub fn training_table(
         ..TrainingTable::default()
     };
 
+    let et_times = etd.times.as_deref();
+    // The path family's bookkeeping: the output row of each (entity, anchor) pair and the
+    // rows of each anchor, for the per-anchor pass below the row loop to accumulate into.
+    let mut row_of: Vec<Vec<usize>> = if features.path {
+        vec![vec![usize::MAX; anchor_times.len()]; etd.keys.len()]
+    } else {
+        Vec::new()
+    };
+    let mut rows_at: Vec<Vec<usize>> = if features.path {
+        vec![Vec::new(); anchor_times.len()]
+    } else {
+        Vec::new()
+    };
+
     for (ent_row, &key) in etd.keys.iter().enumerate() {
         for (ai, &a) in anchor_times.iter().enumerate() {
             // The filter: an entity that fails it at this anchor contributes no row.
@@ -694,6 +943,7 @@ pub fn training_table(
                     continue;
                 }
             }
+            let row_i = out.y.len();
 
             // The label over the forward window.
             let values = t
@@ -726,6 +976,37 @@ pub fn training_table(
                         let lo = back.map(|s| sat_i64(i128::from(a) - i128::from(s)));
                         agg.pick(aggregate_links(&links[*slot], key, lo, a, Some(values)))
                     }
+                    FeatureSource::EdgeRows { slot, back } => {
+                        let lo = back.map(|s| sat_i64(i128::from(a) - i128::from(s)));
+                        aggregate_links(&links[*slot], key, lo, a, None).count
+                    }
+                    FeatureSource::Age => {
+                        let ts = et_times.expect("entity times checked when the age family is on");
+                        (a.saturating_sub(ts[ent_row])) as f64 / 86_400.0
+                    }
+                    FeatureSource::Recency { slot, latest } => {
+                        let l = &links[*slot];
+                        let w = l.window(key, None, a);
+                        if w.is_empty() {
+                            -1.0
+                        } else {
+                            let (_, cti) = needed[*slot];
+                            let times = tables.tables[cti]
+                                .times
+                                .as_deref()
+                                .expect("child times checked when the recency family is on");
+                            let base = l.offsets[key as usize] as usize;
+                            let pos = if *latest {
+                                base + w.end - 1
+                            } else {
+                                base + w.start
+                            };
+                            (a.saturating_sub(times[l.child[pos] as usize])) as f64 / 86_400.0
+                        }
+                    }
+                    // The path columns are placeholders here; the per-anchor pass below
+                    // the row loop fills them.
+                    FeatureSource::Path => 0.0,
                 };
                 out.columns[fi].push(v);
             }
@@ -734,6 +1015,111 @@ pub fn training_table(
             out.stage.push(stages[ai]);
             out.entities.push(key);
             out.anchors.push(a);
+            if features.path {
+                row_of[ent_row][ai] = row_i;
+                rows_at[ai].push(row_i);
+            }
+        }
+    }
+
+    // The path family: one pass over each grandchild table per anchor. Every grandchild
+    // row inside a window finds its child row through its own foreign key and through it
+    // the entity through the child row's — unless the child row is hidden at the anchor
+    // (its time above it), its foreign key dangles, or the entity has no row there
+    // (filtered out), in which case it counts for nobody. The grandchild rows are visited
+    // in table order, so the f64 sums match a plain scan's bit for bit.
+    if features.path {
+        let max_key = etd.keys.iter().copied().max().map_or(0, |m| m as usize);
+        let mut ent_row_of_key = vec![usize::MAX; max_key + 1];
+        for (er, &k) in etd.keys.iter().enumerate() {
+            ent_row_of_key[k as usize] = er;
+        }
+        let pos_of_key: Vec<Vec<usize>> = needed
+            .iter()
+            .map(|&(_, cti)| {
+                let td = &tables.tables[cti];
+                let m = td.keys.iter().copied().max().map_or(0, |mm| mm as usize);
+                let mut p = vec![usize::MAX; m + 1];
+                for (r, &k) in td.keys.iter().enumerate() {
+                    p[k as usize] = r;
+                }
+                p
+            })
+            .collect();
+        for (ai, &a) in anchor_times.iter().enumerate() {
+            for pair in &path_pairs {
+                let gtd = &tables.tables[pair.g_table];
+                let g_times = gtd
+                    .times
+                    .as_deref()
+                    .expect("grandchild times checked when the path family is on");
+                let g_fks = &gtd.fkeys[&pair.gei];
+                let g_cols: Vec<&[f64]> = gtd.columns.iter().map(|c| c.as_slice()).collect();
+                let (cei, cti) = needed[pair.c_slot];
+                let ctd = &tables.tables[cti];
+                let c_times = ctd
+                    .times
+                    .as_deref()
+                    .expect("the pair's child table is timed");
+                let c_fks = &ctd.fkeys[&cei];
+                let pos_of = &pos_of_key[pair.c_slot];
+                for r in 0..gtd.keys.len() {
+                    let t = g_times[r];
+                    if t > a {
+                        continue; // every window's right end is the anchor
+                    }
+                    let Some(&c_pos) = pos_of.get(g_fks[r] as usize) else {
+                        continue; // a dangling foreign key owns no child row
+                    };
+                    if c_pos == usize::MAX || c_times[c_pos] > a {
+                        continue;
+                    }
+                    let Some(&er) = ent_row_of_key.get(c_fks[c_pos] as usize) else {
+                        continue; // a dangling entity key owns no entity
+                    };
+                    if er == usize::MAX {
+                        continue;
+                    }
+                    let row = row_of[er][ai];
+                    if row == usize::MAX {
+                        continue;
+                    }
+                    for w in &pair.windows {
+                        if let Some(s) = w.back {
+                            if t <= sat_i64(i128::from(a) - i128::from(s)) {
+                                continue;
+                            }
+                        }
+                        let seen = out.columns[w.rows_fi][row];
+                        out.columns[w.rows_fi][row] = seen + 1.0;
+                        for &(agg, dc, fi) in &w.aggs {
+                            let x = g_cols[dc][r];
+                            let v = out.columns[fi][row];
+                            out.columns[fi][row] = match agg {
+                                WinAgg::Count => v + 1.0,
+                                WinAgg::Sum => v + x,
+                                WinAgg::Min => {
+                                    if seen == 0.0 { x } else { v.min(x) }
+                                }
+                                WinAgg::Max => {
+                                    if seen == 0.0 { x } else { v.max(x) }
+                                }
+                                WinAgg::Avg => v, // fixed up below, sum over count
+                            };
+                        }
+                    }
+                }
+                for &(rows_fi, sum_fi, avg_fi) in &pair.fixups {
+                    for &row in &rows_at[ai] {
+                        let cnt = out.columns[rows_fi][row];
+                        out.columns[avg_fi][row] = if cnt > 0.0 {
+                            out.columns[sum_fi][row] / cnt
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
         }
     }
 
@@ -1799,5 +2185,434 @@ mod tests {
             assert_eq!(got.entities, want.entities, "entities differ: {text}");
             assert_eq!(got.anchors, want.anchors, "anchors differ: {text}");
         }
+    }
+
+    // ─── Feature families ───────────────────────────────────────────────────────────
+
+    /// users <- posts <- votes, plus notes (a child table with no numeric columns): the
+    /// two-hop chain the path family needs, votes reaching the entity through posts.
+    fn chain() -> Schema {
+        Schema {
+            tables: vec![
+                TableDef {
+                    name: "users".to_string(),
+                    primary_key: "user_id".to_string(),
+                    time_column: Some("joined_at".to_string()),
+                    columns: vec![ColumnDef {
+                        name: "karma".to_string(),
+                        kind: ColumnKind::Numeric,
+                    }],
+                },
+                TableDef {
+                    name: "posts".to_string(),
+                    primary_key: "post_id".to_string(),
+                    time_column: Some("posted_at".to_string()),
+                    columns: vec![ColumnDef {
+                        name: "score".to_string(),
+                        kind: ColumnKind::Numeric,
+                    }],
+                },
+                TableDef {
+                    name: "notes".to_string(),
+                    primary_key: "note_id".to_string(),
+                    time_column: Some("at".to_string()),
+                    columns: vec![],
+                },
+                TableDef {
+                    name: "votes".to_string(),
+                    primary_key: "vote_id".to_string(),
+                    time_column: Some("at".to_string()),
+                    columns: vec![ColumnDef {
+                        name: "weight".to_string(),
+                        kind: ColumnKind::Numeric,
+                    }],
+                },
+            ],
+            edges: vec![
+                EdgeDef {
+                    src_table: "posts".to_string(),
+                    fkey: "user_id".to_string(),
+                    dst_table: "users".to_string(),
+                },
+                EdgeDef {
+                    src_table: "notes".to_string(),
+                    fkey: "user_id".to_string(),
+                    dst_table: "users".to_string(),
+                },
+                EdgeDef {
+                    src_table: "votes".to_string(),
+                    fkey: "post_id".to_string(),
+                    dst_table: "posts".to_string(),
+                },
+            ],
+        }
+    }
+
+    /// users u0 (joined day 0, karma 5), u1 (day 0, 7), u2 (day 10, 9). posts p0 (u0, day
+    /// 1, score 5), p1 (u0, day 3, 7), p2 (u1, day 2, 9), p3 (u0, day 11 — after every
+    /// interesting anchor). notes n0 (u0, day 2), n1 (u2, day 12). votes v0 (p0, day 2,
+    /// weight 1), v1 (p0, day 5, 2), v2 (p1, day 10 exactly, 4), v3 (p1, one second past
+    /// day 10, 8), v4 (p3, day 9 — its parent post is hidden at day 10, 16).
+    fn chain_tables() -> Tables {
+        let mut posts_fkeys = HashMap::new();
+        posts_fkeys.insert(0usize, vec![0u32, 0, 1, 0]);
+        let mut notes_fkeys = HashMap::new();
+        notes_fkeys.insert(1usize, vec![0u32, 2]);
+        let mut votes_fkeys = HashMap::new();
+        votes_fkeys.insert(2usize, vec![10u32, 10, 11, 11, 13]);
+        Tables {
+            tables: vec![
+                TableData {
+                    times: Some(vec![0, 0, 10 * DAY]),
+                    keys: vec![0, 1, 2],
+                    columns: vec![vec![5.0, 7.0, 9.0]],
+                    fkeys: HashMap::new(),
+                },
+                TableData {
+                    times: Some(vec![DAY, 3 * DAY, 2 * DAY, 11 * DAY]),
+                    keys: vec![10, 11, 12, 13],
+                    columns: vec![vec![5.0, 7.0, 9.0, 1.0]],
+                    fkeys: posts_fkeys,
+                },
+                TableData {
+                    times: Some(vec![2 * DAY, 12 * DAY]),
+                    keys: vec![20, 21],
+                    columns: vec![],
+                    fkeys: notes_fkeys,
+                },
+                TableData {
+                    times: Some(vec![2 * DAY, 5 * DAY, 10 * DAY, 10 * DAY + 1, 9 * DAY]),
+                    keys: vec![30, 31, 32, 33, 34],
+                    columns: vec![vec![1.0, 2.0, 4.0, 8.0, 16.0]],
+                    fkeys: votes_fkeys,
+                },
+            ],
+        }
+    }
+
+    fn chain_plan() -> AnchorPlan {
+        AnchorPlan {
+            horizon: 0,
+            spacing: 5 * DAY,
+            first: 0,
+            train_fraction: 0.5,
+            valid_fraction: 0.25,
+        }
+    }
+
+    fn chain_query(schema: &Schema) -> PredictiveQuery {
+        parse(
+            "predict count(posts.*, 0, 30) > 0 for each users.user_id",
+            schema,
+        )
+        .expect("the chain query must parse")
+    }
+
+    fn all_families() -> FeatureSet {
+        FeatureSet {
+            child_rows: true,
+            age: true,
+            recency: true,
+            path: true,
+            ..FeatureSet::default()
+        }
+    }
+
+    #[test]
+    fn added_families_emit_in_order_and_default_matches_the_old_output() {
+        let schema = chain();
+        let tables = chain_tables();
+        let q = chain_query(&schema);
+        let tt = training_table_with(&schema, &tables, &q, &chain_plan(), &all_families())
+            .expect("the all-families build must succeed");
+
+        assert_eq!(tt.feature_names.len(), 58);
+        assert_eq!(tt.feature_names[0], "users.karma");
+        assert_eq!(tt.feature_names[1], "posts.score_count_all");
+        assert_eq!(tt.feature_names[21], "posts.rows_count_all");
+        assert_eq!(tt.feature_names[24], "posts.rows_count_7d");
+        assert_eq!(tt.feature_names[25], "notes.rows_count_all");
+        assert_eq!(tt.feature_names[29], "users_age_days");
+        assert_eq!(tt.feature_names[30], "posts.since_last_days");
+        assert_eq!(tt.feature_names[31], "posts.since_first_days");
+        assert_eq!(tt.feature_names[32], "notes.since_last_days");
+        assert_eq!(tt.feature_names[33], "notes.since_first_days");
+        assert_eq!(tt.feature_names[34], "votes.via_posts.rows_count_all");
+        assert_eq!(tt.feature_names[35], "votes.via_posts.weight_count_all");
+        assert_eq!(tt.feature_names[36], "votes.via_posts.weight_sum_all");
+        assert_eq!(tt.feature_names[37], "votes.via_posts.weight_avg_all");
+        assert_eq!(tt.feature_names[54], "votes.via_posts.weight_sum_7d");
+        assert_eq!(tt.feature_names[55], "votes.via_posts.weight_avg_7d");
+        assert_eq!(tt.feature_names[57], "votes.via_posts.weight_max_7d");
+
+        // The default set reproduces the pre-change output exactly: the same leading
+        // columns and nothing else.
+        let plain = training_table(&schema, &tables, &q, &chain_plan())
+            .expect("the default build must succeed");
+        assert_eq!(plain.feature_names, tt.feature_names[..21]);
+        assert_eq!(plain.columns, tt.columns[..21]);
+    }
+
+    #[test]
+    fn added_families_match_naive_scans() {
+        let schema = chain();
+        let tables = chain_tables();
+        let q = chain_query(&schema);
+        let tt = training_table_with(&schema, &tables, &q, &chain_plan(), &all_families())
+            .expect("the all-families build must succeed");
+
+        let users = &tables.tables[0];
+        let posts = &tables.tables[1];
+        let notes = &tables.tables[2];
+        let votes = &tables.tables[3];
+        let u_times = users.times.as_deref().expect("users times");
+        let p_times = posts.times.as_deref().expect("posts times");
+        let n_times = notes.times.as_deref().expect("notes times");
+        let v_times = votes.times.as_deref().expect("votes times");
+        let p_fks = &posts.fkeys[&0];
+        let n_fks = &notes.fkeys[&1];
+        let v_fks = &votes.fkeys[&2];
+
+        for i in 0..tt.n_rows() {
+            let key = tt.entities[i];
+            let a = tt.anchors[i];
+            let mut want = Vec::with_capacity(tt.feature_names.len());
+
+            // entity
+            want.push(users.columns[0][key as usize]);
+
+            // child: posts, five aggregates per window, folded in the link fold's order
+            // (time-ascending, ties row-ascending) so the f64 sums are bit-identical.
+            let mut p_rows: Vec<usize> =
+                (0..posts.keys.len()).filter(|&r| p_fks[r] == key).collect();
+            p_rows.sort_by_key(|&r| (p_times[r], r));
+            for (_, back) in BACKWARD_WINDOWS {
+                let lo = back.map(|s| i128::from(a) - i128::from(s));
+                let v = aggregate_naive(
+                    &p_rows,
+                    p_times,
+                    Some(posts.columns[0].as_slice()),
+                    lo,
+                    i128::from(a),
+                );
+                for agg in WinAgg::ALL {
+                    want.push(agg.pick(v));
+                }
+            }
+
+            // child_rows: posts then notes
+            for (fks, times) in [(p_fks.as_slice(), p_times), (n_fks.as_slice(), n_times)] {
+                for (_, back) in BACKWARD_WINDOWS {
+                    let n = (0..times.len())
+                        .filter(|&r| {
+                            fks[r] == key
+                                && times[r] <= a
+                                && back.is_none_or(|s| times[r] > a - s)
+                        })
+                        .count();
+                    want.push(n as f64);
+                }
+            }
+
+            // age
+            want.push((a - u_times[key as usize]) as f64 / 86_400.0);
+
+            // recency: posts then notes, latest then earliest
+            for (fks, times) in [(p_fks.as_slice(), p_times), (n_fks.as_slice(), n_times)] {
+                let vis: Vec<i64> = (0..times.len())
+                    .filter(|&r| fks[r] == key && times[r] <= a)
+                    .map(|r| times[r])
+                    .collect();
+                want.push(if vis.is_empty() {
+                    -1.0
+                } else {
+                    (a - vis.iter().copied().max().expect("some row")) as f64 / 86_400.0
+                });
+                want.push(if vis.is_empty() {
+                    -1.0
+                } else {
+                    (a - vis.iter().copied().min().expect("some row")) as f64 / 86_400.0
+                });
+            }
+
+            // path: votes.via_posts, one scan in votes row order like the builder's
+            for (_, back) in BACKWARD_WINDOWS {
+                let mut cnt = 0.0;
+                let mut sum = 0.0;
+                let mut min = 0.0;
+                let mut max = 0.0;
+                for r in 0..votes.keys.len() {
+                    let t = v_times[r];
+                    if t > a {
+                        continue;
+                    }
+                    if let Some(s) = back {
+                        if t <= a - s {
+                            continue;
+                        }
+                    }
+                    let pp = posts
+                        .keys
+                        .iter()
+                        .position(|&k| k == v_fks[r])
+                        .expect("the vote's post exists");
+                    if p_times[pp] > a {
+                        continue; // the child post is hidden at this anchor
+                    }
+                    if p_fks[pp] != key {
+                        continue; // the post belongs to another entity
+                    }
+                    let x = votes.columns[0][r];
+                    if cnt == 0.0 {
+                        min = x;
+                        max = x;
+                    } else {
+                        min = min.min(x);
+                        max = max.max(x);
+                    }
+                    cnt += 1.0;
+                    sum += x;
+                }
+                want.push(cnt);
+                want.push(cnt); // the column count equals the row count (no nulls here)
+                want.push(sum);
+                want.push(if cnt > 0.0 { sum / cnt } else { 0.0 });
+                want.push(min);
+                want.push(max);
+            }
+
+            assert_eq!(row_at(&tt, i), want, "row {i} (entity {key}, anchor {a})");
+        }
+    }
+
+    #[test]
+    fn path_recency_and_age_respect_the_anchor() {
+        let schema = chain();
+        let tables = chain_tables();
+        let q = chain_query(&schema);
+        let tt = training_table_with(&schema, &tables, &q, &chain_plan(), &all_families())
+            .expect("the all-families build must succeed");
+
+        // Row order: entity-major, anchors 0, 5d, 10d; u0 rows 0..3, u1 3..6, u2 6..9.
+        assert_eq!(tt.n_rows(), 9);
+        assert_eq!(tt.entities, vec![0, 0, 0, 1, 1, 1, 2, 2, 2]);
+
+        // u0 at anchor day 10 (row 2): p3 (day 11) is out of every window; the day-10
+        // vote v2 is exactly at the anchor and counts, the one-second-later v3 does not,
+        // and v4's parent post p3 is after the anchor, so v4 counts for nobody. The 7-day
+        // window (day 3, day 10] holds p1 not p0, so its row count is 0 and v0 drops out.
+        let r = row_at(&tt, 2);
+        assert_eq!(r[29], 10.0, "u0's age at day 10");
+        assert_eq!(
+            &r[21..25],
+            &[2.0, 2.0, 2.0, 0.0],
+            "u0's posts row counts, window by window"
+        );
+        assert_eq!(
+            &r[30..32],
+            &[7.0, 9.0],
+            "u0's posts recency: p1 (day 3) then p0 (day 1)"
+        );
+        assert_eq!(&r[32..34], &[8.0, 8.0], "u0's notes recency: n0 only");
+        assert_eq!(
+            &r[34..40],
+            &[3.0, 3.0, 7.0, 7.0 / 3.0, 1.0, 4.0],
+            "u0's votes.via_posts all-history window: v0, v1, v2"
+        );
+        assert_eq!(
+            &r[52..58],
+            &[2.0, 2.0, 6.0, 3.0, 2.0, 4.0],
+            "u0's votes.via_posts 7-day window: v1, v2"
+        );
+
+        // u0 at anchor day 0 (row 0): nothing visible yet — zero counts, recency -1.
+        let r0 = row_at(&tt, 0);
+        assert_eq!(r0[29], 0.0, "u0's age at day 0");
+        assert_eq!(&r0[21..29], &[0.0; 8], "no child rows in any window at day 0");
+        assert_eq!(&r0[30..34], &[-1.0; 4], "no child rows, recency -1");
+        assert_eq!(&r0[34..58], &[0.0; 24], "no grandchild rows");
+
+        // u1 at day 10 (row 5): no votes through p2, and v3 (one second past the anchor)
+        // sits on p1, which belongs to u0.
+        let r5 = row_at(&tt, 5);
+        assert_eq!(&r5[21..25], &[1.0, 1.0, 1.0, 0.0], "u1's posts row counts");
+        assert_eq!(&r5[34..58], &[0.0; 24], "u1 has no votes through p2");
+
+        // u2 at day 10 (row 8): joined day 10 so age 0; n1 (day 12) is after the anchor;
+        // no posts, no votes.
+        let r8 = row_at(&tt, 8);
+        assert_eq!(r8[29], 0.0, "u2 joined day 10: age 0 at day 10");
+        assert_eq!(&r8[21..29], &[0.0; 8]);
+        assert_eq!(&r8[30..34], &[-1.0; 4], "n1 (day 12) is after the anchor");
+        assert_eq!(&r8[34..58], &[0.0; 24]);
+    }
+
+    #[test]
+    fn switched_on_families_reject_the_untimed_tables_they_need() {
+        let schema = chain();
+        let q = chain_query(&schema);
+
+        // notes untimed: child_rows and recency read its times, the default families do
+        // not.
+        let mut tables = chain_tables();
+        tables.tables[2].times = None;
+        let err = training_table_with(
+            &schema,
+            &tables,
+            &q,
+            &chain_plan(),
+            &FeatureSet {
+                child_rows: true,
+                ..FeatureSet::default()
+            },
+        )
+        .expect_err("child_rows needs notes' times");
+        assert!(matches!(err, QueryError::MissingTimeColumn { .. }));
+        let err = training_table_with(
+            &schema,
+            &tables,
+            &q,
+            &chain_plan(),
+            &FeatureSet {
+                recency: true,
+                ..FeatureSet::default()
+            },
+        )
+        .expect_err("recency needs notes' times");
+        assert!(matches!(err, QueryError::MissingTimeColumn { .. }));
+        training_table_with(&schema, &tables, &q, &chain_plan(), &FeatureSet::default())
+            .expect_err("the child family needs notes' times, unchanged from before");
+
+        // votes untimed: the path family reads its times.
+        let mut tables = chain_tables();
+        tables.tables[3].times = None;
+        let err = training_table_with(
+            &schema,
+            &tables,
+            &q,
+            &chain_plan(),
+            &FeatureSet {
+                path: true,
+                ..FeatureSet::default()
+            },
+        )
+        .expect_err("path needs votes' times");
+        assert!(matches!(err, QueryError::MissingTimeColumn { .. }));
+
+        // users untimed: the age family reads the entity table's times.
+        let mut tables = chain_tables();
+        tables.tables[0].times = None;
+        let err = training_table_with(
+            &schema,
+            &tables,
+            &q,
+            &chain_plan(),
+            &FeatureSet {
+                age: true,
+                ..FeatureSet::default()
+            },
+        )
+        .expect_err("age needs users' times");
+        assert!(matches!(err, QueryError::MissingTimeColumn { .. }));
     }
 }

@@ -12,9 +12,17 @@
 //! plus the validation anchor itself), `search` ([`boost::plan::search`] over
 //! the protocol's space: `max_depth` 4/6, `learning_rate` 0.05/0.1, `lambda`
 //! 1/10, `n_rounds` 300), `train` (the best space entry with early stopping,
-//! patience 20, on the time-ordered validation stage). Peak RSS, the
+//! patience 20, on the time-ordered validation stage). The raw `f64` feature
+//! columns are freed as soon as each is binned — `full_bins` is built column by
+//! column with `std::mem::take` — because the counted run sits under a 10 GB
+//! memory cap and rows × features × 12 bytes is what carrying both at once
+//! costs. Peak RSS, the
 //! one-minute load average and the GPU memory in use are printed with each
-//! stage and written to `record.json`; the predictions land as parquet beside
+//! stage and written to `record.json`; the final model's score on the
+//! validation rows prints as `VALID_METRIC` (`roc_auc` for a binary target,
+//! `nmae` — mean absolute error over the training labels' standard deviation,
+//! ddof 1 — for a numeric one) and lands in `record.json` beside the feature
+//! families; the predictions land as parquet beside
 //! it with the same three columns as the kumo arm (`entity`, `anchor_time`,
 //! `prediction`).
 //!
@@ -30,7 +38,10 @@
 //! reads the subset those files use (2-space indent maps, `- ` lists of maps,
 //! flow lists, quoted or plain scalars, integer values, `#` comments). The
 //! schema is the only input besides the parquet files: no dataset or column
-//! name is baked into this example. Run:
+//! name is baked into this example. The top-level `boost_features` key (a flow
+//! list or a comma-separated string of family names) picks the training
+//! features' families; `--families` on the command line overrides it; with
+//! neither the builder's default (`entity`, `child`) runs. Run:
 //!
 //! ```sh
 //! cargo run --release --example h2h_arm -- --dataset rel-stack \
@@ -51,7 +62,8 @@ use std::time::Instant;
 use boost::plan::{self, EarlyStop, Plan, SearchSpace};
 use boost::pquery::{
     AnchorPlan, ColumnDef, ColumnKind, EdgeDef, Schema, SplitStage, TableData, TableDef, Tables,
-    TrainingTable, anchors, parse, training_table,
+    TrainingTable, anchors, parse,
+    table::{FeatureSet, training_table_with},
 };
 use boost::{Loss, apply_quantile_edges, fit_quantile_edges};
 
@@ -209,6 +221,9 @@ struct TaskSpec {
     /// at the validation timestamp (both recorded in the schema).
     anchor_spacing_days: i64,
     anchor_count: i64,
+    /// The schema's `boost_features` family names, when the key is there;
+    /// `--families` overrides it, and with neither the builder's default runs.
+    boost_features: Option<Vec<String>>,
 }
 
 fn load_schema(path: &Path, task_name: &str) -> (Schema, TaskSpec, PathBuf) {
@@ -256,6 +271,21 @@ fn load_schema(path: &Path, task_name: &str) -> (Schema, TaskSpec, PathBuf) {
         .unwrap_or_else(|| panic!("schema: no task {task_name:?}"));
     let ts = task.get("timestamps").expect("schema: task timestamps");
     let boost_anchors = root.get("boost_anchors").expect("schema: boost_anchors");
+    let boost_features = root.get("boost_features").map(|y| match y {
+        Yaml::Seq(items) => items
+            .iter()
+            .map(|f| match f {
+                Yaml::Scalar(s) => s.trim_matches('"').to_string(),
+                _ => panic!("schema: boost_features must be a flow list of family names"),
+            })
+            .collect(),
+        Yaml::Scalar(s) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => panic!("schema: boost_features must be a flow list or a comma-separated string"),
+    });
     let spec = TaskSpec {
         pql: task.str("pql"),
         entity_table: task.str("entity_table"),
@@ -265,6 +295,7 @@ fn load_schema(path: &Path, task_name: &str) -> (Schema, TaskSpec, PathBuf) {
         test_ts: ts_epoch(&ts.str("test")),
         anchor_spacing_days: boost_anchors.i64("spacing_days"),
         anchor_count: boost_anchors.i64("count"),
+        boost_features,
     };
     (Schema { tables, edges }, spec, data_dir)
 }
@@ -724,6 +755,52 @@ fn git_rev() -> String {
 
 // ─── main ───────────────────────────────────────────────────────────────────────
 
+/// Parse a comma-separated family list into a `FeatureSet`: the named families
+/// on, the rest off. An unknown name stops the run — a typoed family would
+/// silently shrink the feature set.
+fn parse_families(list: &str) -> FeatureSet {
+    let mut fs = FeatureSet {
+        entity: false,
+        child: false,
+        child_rows: false,
+        age: false,
+        recency: false,
+        path: false,
+    };
+    for name in list.split(',') {
+        match name.trim() {
+            "" => {}
+            "entity" => fs.entity = true,
+            "child" => fs.child = true,
+            "child_rows" => fs.child_rows = true,
+            "age" => fs.age = true,
+            "recency" => fs.recency = true,
+            "path" => fs.path = true,
+            other => panic!(
+                "unknown feature family {other:?} (valid: entity, child, child_rows, age, recency, path)"
+            ),
+        }
+    }
+    fs
+}
+
+/// The set's on-families as the canonical comma list, in emission order.
+fn families_list(fs: &FeatureSet) -> String {
+    [
+        ("entity", fs.entity),
+        ("child", fs.child),
+        ("child_rows", fs.child_rows),
+        ("age", fs.age),
+        ("recency", fs.recency),
+        ("path", fs.path),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect::<Vec<&str>>()
+    .join(",")
+}
+
 fn arg_map() -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut it = std::env::args().skip_while(|a| a != "--").skip(1);
@@ -762,6 +839,16 @@ fn main() {
 
     // The query, parsed against the schema.
     let query = parse(&spec.pql, &schema).expect("the schema pql must parse");
+
+    // The feature families: --families overrides the schema's boost_features key; with
+    // neither, the builder's default (entity, child).
+    let (families, families_from) = match args.get("--families") {
+        Some(list) => (parse_families(list), "--families"),
+        None => match &spec.boost_features {
+            Some(names) => (parse_families(&names.join(",")), "schema"),
+            None => (FeatureSet::default(), "default"),
+        },
+    };
 
     // The anchor plan: `count` anchors every `spacing_days`, the last on the
     // validation timestamp; the label horizon is the task's window. The stage
@@ -833,10 +920,10 @@ fn main() {
     let tables = Tables {
         tables: loaded.iter().map(|l| l.data.clone()).collect(),
     };
-    let tt_raw =
-        training_table(&schema, &tables, &query, &plan_a).expect("the training table must build");
+    let tt_raw = training_table_with(&schema, &tables, &query, &plan_a, &families)
+        .expect("the training table must build");
     let n_raw = tt_raw.n_rows();
-    let tt = asof_table(tt_raw, loaded[eti].data.times.as_deref());
+    let mut tt = asof_table(tt_raw, loaded[eti].data.times.as_deref());
     stage("train_table", t.elapsed());
     println!(
         "ASOF_CUT training {}/{} rows kept (entity time at or before its anchor)",
@@ -852,6 +939,11 @@ fn main() {
     println!(
         "TRAINING_TABLE_ROWS {} (train {n_train} valid {n_valid} test {n_test}) features {}",
         tt.n_rows(),
+        tt.feature_names.len()
+    );
+    println!(
+        "FEATURE_SET {} features {} from {families_from}",
+        families_list(&families),
         tt.feature_names.len()
     );
     assert!(
@@ -890,11 +982,17 @@ fn main() {
         .collect();
     let mut edges: Vec<Vec<f64>> = Vec::with_capacity(tt.columns.len());
     let mut full_bins: Vec<Vec<u32>> = Vec::with_capacity(tt.columns.len());
-    for col in &tt.columns {
+    // Column by column, and the raw f64 column is taken out as soon as its bins
+    // exist: the counted run sits under a 10 GB memory cap, and rows x features
+    // x 12 bytes is what carrying both at once costs. `stage`, `y`,
+    // `feature_names` and the row count stay; nothing after this loop reads the
+    // raw columns.
+    for col in tt.columns.iter_mut() {
         let train_col: Vec<f64> = train_idx.iter().map(|&i| col[i]).collect();
         let e = fit_quantile_edges(&train_col, base_plan.n_bins);
         full_bins.push(apply_quantile_edges(col, &e));
         edges.push(e);
+        std::mem::take(col);
     }
     let slice = |idx: &[usize]| {
         full_bins
@@ -956,6 +1054,24 @@ fn main() {
         "EARLY_STOP best_round {best_round} best_score {best_score:.6} rounds_run {rounds_run}"
     );
 
+    // The final model on the validation rows, outside the protocol's timed
+    // stages: roc_auc for a binary target, nmae — mean absolute error over the
+    // training labels' standard deviation (ddof 1) — for a numeric one.
+    let valid_pred: Vec<f64> = (0..valid_idx.len())
+        .map(|p| {
+            let bins: Vec<u32> = valid_bins.iter().map(|c| c[p]).collect();
+            match loss {
+                Loss::Logistic => model.predict_proba_row(&bins),
+                Loss::Squared => model.predict_row(&bins),
+            }
+        })
+        .collect();
+    let (valid_metric, valid_value) = match loss {
+        Loss::Logistic => ("roc_auc", roc_auc(&valid_pred, &y_valid)),
+        Loss::Squared => ("nmae", nmae(&valid_pred, &y_valid, &y_train)),
+    };
+    println!("VALID_METRIC {valid_metric} {valid_value:.6} rows {n_valid}");
+
     // score (untimed, outside the protocol's boundary): the entities that
     // exist at the test timestamp (the as-of cut keeps them — the same rule
     // as above), features through the same training_table machinery, labels
@@ -972,7 +1088,7 @@ fn main() {
         train_fraction: 0.0,
         valid_fraction: 0.0,
     };
-    let score_tt = training_table(&schema, &tables, &query, &score_plan)
+    let score_tt = training_table_with(&schema, &tables, &query, &score_plan, &families)
         .expect("the scoring table must build");
     let n_raw = score_tt.n_rows();
     let score_tt = asof_table(score_tt, loaded[eti].data.times.as_deref());
@@ -1036,12 +1152,69 @@ fn main() {
                     "{{\"best_round\": {best_round}, \"best_score\": {best_score:.6}, \"rounds_run\": {rounds_run}}}"
                 ),
             ),
+            ("valid_metric", format!("\"{valid_metric}\"")),
+            ("valid_value", format!("{valid_value:.6}")),
+            ("valid_rows", format!("{n_valid}")),
+            ("families", format!("\"{}\"", families_list(&families))),
+            ("families_from", format!("\"{families_from}\"")),
             ("prediction_rows", format!("{}", predictions.len())),
             ("predictions", format!("\"{}\"", pred_path.display())),
         ],
     );
     println!("RECORD {}", out_dir.join("record.json").display());
     println!("ARM_DONE");
+}
+
+/// Rank-based ROC AUC over the validation rows: ties take the average rank, the
+/// positives' rank sum feeds the Mann-Whitney U. NaN when one class is absent —
+/// there is no ordering to measure.
+fn roc_auc(scores: &[f64], labels: &[f64]) -> f64 {
+    let n_pos = labels.iter().filter(|&&y| y > 0.0).count();
+    let n_neg = labels.len() - n_pos;
+    if n_pos == 0 || n_neg == 0 {
+        return f64::NAN;
+    }
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[a].partial_cmp(&scores[b]).expect("scores are not NaN"));
+    let mut rank = vec![0.0; scores.len()];
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i;
+        while j + 1 < order.len() && scores[order[j + 1]] == scores[order[i]] {
+            j += 1;
+        }
+        let avg = (i + j + 2) as f64 / 2.0; // the average of the 1-based ranks i+1..=j+1
+        for &k in &order[i..=j] {
+            rank[k] = avg;
+        }
+        i = j + 1;
+    }
+    let rank_sum: f64 = (0..labels.len())
+        .filter(|&k| labels[k] > 0.0)
+        .map(|k| rank[k])
+        .sum();
+    (rank_sum - (n_pos * (n_pos + 1)) as f64 / 2.0) / (n_pos * n_neg) as f64
+}
+
+/// Mean absolute error over the training labels' standard deviation (ddof 1);
+/// NaN when fewer than two training labels give no standard deviation.
+fn nmae(pred: &[f64], truth: &[f64], train: &[f64]) -> f64 {
+    if train.len() < 2 {
+        return f64::NAN;
+    }
+    let mean = train.iter().sum::<f64>() / train.len() as f64;
+    let var = train
+        .iter()
+        .map(|y| (y - mean) * (y - mean))
+        .sum::<f64>()
+        / (train.len() - 1) as f64;
+    let mae = pred
+        .iter()
+        .zip(truth)
+        .map(|(p, y)| (p - y).abs())
+        .sum::<f64>()
+        / pred.len() as f64;
+    mae / var.sqrt()
 }
 
 /// Write the predictions as a three-column parquet file, no compression.
