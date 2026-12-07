@@ -1478,8 +1478,9 @@ mod tests {
     }
 
     /// A seeded pseudo-random shop: 6 customers (one own numeric column), two child tables
-    /// (orders, clicks) with random parents, times over a 600-day span — so ties at anchors
-    /// and rows outside every window both occur — and random amounts.
+    /// (orders, clicks) with random parents, times at day resolution over a 120-day span —
+    /// so seed 0x5EED draws two same-parent time ties into `orders`, and rows outside every
+    /// window still occur — and random amounts.
     fn random_tables(seed: u64) -> (Schema, Tables) {
         let mut rng = Rng::new(seed);
         let schema = Schema {
@@ -1551,7 +1552,7 @@ mod tests {
                 td.times
                     .as_mut()
                     .expect("some")
-                    .push((rng.below(600) as i64 - 200) * DAY);
+                    .push((rng.below(120) as i64 - 100) * DAY);
                 td.keys.push(1000 + r as u32);
                 td.columns[0].push(rng.below(1000) as f64 / 10.0);
                 td.fkeys.entry(edge).or_default().push(rng.below(6) as u32);
@@ -1757,6 +1758,20 @@ mod tests {
     #[test]
     fn link_store_matches_the_naive_oracle() {
         let (schema, tables) = random_tables(0x5EED);
+        // The test exists for the tie: one parent with two child rows at the same time, so
+        // the equal-time order of the link fold is checked against the oracle's. Fail here
+        // rather than silently drop the coverage if the draw changes again.
+        assert!(
+            tables.tables[1..].iter().any(|td| {
+                let times = td.times.as_deref().expect("times");
+                td.fkeys.values().any(|fks| {
+                    (0..td.keys.len()).any(|a| {
+                        (a + 1..td.keys.len()).any(|b| times[a] == times[b] && fks[a] == fks[b])
+                    })
+                })
+            }),
+            "the random data lost its same-parent time tie; parity no longer exercises it",
+        );
         let plan = AnchorPlan {
             horizon: 10 * DAY,
             spacing: 5 * DAY,
