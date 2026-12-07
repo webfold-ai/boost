@@ -24,10 +24,15 @@
 //! aggregates over each numeric child column under the fixed windows of this slice: all
 //! history, 90 days, 30 days and 7 days.
 //!
-//! Windows are computed by a plain scan of the entity's child rows ([`aggregate_naive`],
-//! private) — the test oracle for the link-store path that replaces it.
+//! Windows are computed through the link store: one `apeiron::map::hashtrinity::Links` per
+//! edge into the entity table, each window's rows cut out by `Links::window` at the anchor
+//! (`lo < t <= hi` over time-ascending rows). The plain scan of the entity's child rows
+//! (`aggregate_naive`) stays, compiled for the tests only, as the oracle the parity test
+//! checks the link-store path against.
 
 use std::collections::HashMap;
+
+use apeiron::map::hashtrinity::{Links, build as links_build};
 
 use crate::pquery::query::{
     ALL_HISTORY, Agg, ColumnKind, Condition, PredictiveQuery, QueryError, Schema, Target, Window,
@@ -256,42 +261,6 @@ impl AggValue {
     }
 }
 
-/// The test oracle: aggregate the candidate rows by a plain scan, keeping those with
-/// `lo < t <= hi` (`lo` of `None` is all history). O(rows) time, O(1) space. Bounds are `i128`
-/// so no window arithmetic can overflow.
-fn aggregate_naive(
-    rows: &[usize],
-    times: &[i64],
-    values: Option<&[f64]>,
-    lo: Option<i128>,
-    hi: i128,
-) -> AggValue {
-    let mut out = AggValue {
-        count: 0.0,
-        sum: 0.0,
-        min: f64::INFINITY,
-        max: f64::NEG_INFINITY,
-    };
-    for &r in rows {
-        let t = i128::from(times[r]);
-        if lo.is_some_and(|l| t <= l) || t > hi {
-            continue;
-        }
-        out.count += 1.0;
-        if let Some(v) = values {
-            let x = v[r];
-            out.sum += x;
-            out.min = out.min.min(x);
-            out.max = out.max.max(x);
-        }
-    }
-    if out.count == 0.0 {
-        out.min = 0.0;
-        out.max = 0.0;
-    }
-    out
-}
-
 /// One condition resolved to the table, edge and data column its aggregation reads.
 struct ResolvedCond<'a> {
     cond: &'a Condition,
@@ -444,11 +413,70 @@ fn check_shape(schema: &Schema, tables: &Tables, ti: usize) -> Result<(), QueryE
     Ok(())
 }
 
-/// The window aggregate for one condition at one anchor: the condition's aggregation over its
-/// table's candidate rows inside the condition's window around `anchor` — `lo < t <= hi`.
+/// Saturating `i128` → `i64` for a window bound: a bound past the representable epoch range
+/// clamps to it, which decides `lo < t <= hi` against every real event time the same way —
+/// event times are `i64`, so only a bound beyond `i64::MIN`/`i64::MAX` itself could disagree,
+/// at the exact ends.
+///
+/// Cost: O(1) time, O(1) space.
+fn sat_i64(v: i128) -> i64 {
+    match i64::try_from(v) {
+        Ok(x) => x,
+        Err(_) if v > 0 => i64::MAX,
+        Err(_) => i64::MIN,
+    }
+}
+
+/// The window aggregate over one entity's links: [`Links::window`] cuts the parent's row to
+/// the positions with `lo < time <= hi` (two bisections over the time-ascending row), and the
+/// fold reads each position's child row value. An empty window aggregates to zero — count 0
+/// and sum/min/max/avg 0.0 — the zero-fill an entity with no child rows gets.
+///
+/// Cost: O(log k_p) time to cut plus O(m) to fold, m the links inside the window; O(1) space.
+fn aggregate_links(
+    links: &Links,
+    parent: u32,
+    lo: Option<i64>,
+    hi: i64,
+    values: Option<&[f64]>,
+) -> AggValue {
+    let w = links.window(parent, lo, hi);
+    let mut out = AggValue {
+        count: 0.0,
+        sum: 0.0,
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+    };
+    if w.is_empty() {
+        out.min = 0.0;
+        out.max = 0.0;
+        return out;
+    }
+    // `w` is relative to the row's start and `offsets[parent]` is that start; a non-empty
+    // window implies the parent names a row, so the indexing below is in range. `u32 as
+    // usize` is exact: a link count or row position never exceeds the pointer width.
+    let base = links.offsets[parent as usize] as usize;
+    for i in w {
+        let row = links.child[base + i] as usize;
+        out.count += 1.0;
+        if let Some(v) = values {
+            let x = v[row];
+            out.sum += x;
+            out.min = out.min.min(x);
+            out.max = out.max.max(x);
+        }
+    }
+    out
+}
+
+/// The window aggregate for one condition at one anchor for one entity: the condition's
+/// aggregation over its table's links to the entity inside the condition's window around
+/// `anchor` — `lo < t <= hi`, computed in `i128` and saturated by [`sat_i64`].
+///
+/// Cost: [`aggregate_links`]'s.
 fn eval_condition(
-    rows: &[usize],
-    times: &[i64],
+    links: &Links,
+    parent: u32,
     values: Option<&[f64]>,
     cond: &Condition,
     anchor: i64,
@@ -458,22 +486,10 @@ fn eval_condition(
     let lo = if start == ALL_HISTORY {
         None
     } else {
-        Some(i128::from(anchor) + i128::from(start) * unit)
+        Some(sat_i64(i128::from(anchor) + i128::from(start) * unit))
     };
-    let hi = i128::from(anchor) + i128::from(end) * unit;
-    aggregate_naive(rows, times, values, lo, hi)
-}
-
-/// A table's per-row times, refused as a [`QueryError::MissingTimeColumn`] when absent (checked
-/// for every table this function touches before the row loops run, so the loops can trust it).
-fn times_of(tables: &Tables, ti: usize) -> Result<&[i64], QueryError> {
-    tables
-        .tables
-        .get(ti)
-        .and_then(|td| td.times.as_deref())
-        .ok_or_else(|| QueryError::MissingTimeColumn {
-            table: format!("table {ti}"),
-        })
+    let hi = sat_i64(i128::from(anchor) + i128::from(end) * unit);
+    aggregate_links(links, parent, lo, hi, values)
 }
 
 /// The labelled training table one query denotes: one row per (entity, anchor) that passes the
@@ -486,8 +502,10 @@ fn times_of(tables: &Tables, ti: usize) -> Result<&[i64], QueryError> {
 /// order, then per edge (schema order) per fixed backward window (all, 90d, 30d, 7d) per
 /// numeric child column (schema order) the five aggregates count, sum, avg, min, max.
 ///
-/// Cost: with the naive scan, O(entities × anchors × Σ_edges(rows_per_entity × windows ×
-/// columns)) time and O(rows × features) space — the oracle cost the link-store path cuts.
+/// Cost: one link-store build per edge (Θ(child rows + parents)), then per entity and anchor
+/// each window costs O(log k_p) to cut plus O(m) to fold (m its links) — O(entities × anchors
+/// × Σ_edges(log k_p · windows + Σ window links)) time and O(child rows + rows × features)
+/// space. The oracle scan this replaces is O(entities × anchors × Σ_edges k_p · windows).
 ///
 /// # Errors
 ///
@@ -618,6 +636,31 @@ pub fn training_table(
         None => None,
     };
 
+    // One link store per needed edge: the child rows linked to their entity (the parent) in
+    // the CSR form `apeiron::map::hashtrinity::link` cuts at an anchor. A link's `child` value
+    // is its row position in the child table, so a window's positions read the child rows
+    // directly. Parents run to the highest foreign key present; an entity key above it has no
+    // links, and `Links::window` reads that as an empty row.
+    let mut links: Vec<Links> = Vec::with_capacity(needed.len());
+    for &(ei, cti) in &needed {
+        let td = &tables.tables[cti];
+        let fks = td.fkeys.get(&ei).ok_or_else(|| QueryError::BadTableData {
+            table: schema.tables[cti].name.clone(),
+            reason: format!("no foreign keys for edge {ei}"),
+        })?;
+        let Some(times) = td.times.as_deref() else {
+            return Err(QueryError::MissingTimeColumn {
+                table: schema.tables[cti].name.clone(),
+            });
+        };
+        let n_parents = fks.iter().copied().max().map_or(0, |m| m as usize + 1);
+        let built = links_build(fks, times, n_parents).map_err(|e| QueryError::BadTableData {
+            table: schema.tables[cti].name.clone(),
+            reason: format!("the link build refused: {e:?}"),
+        })?;
+        links.push(built);
+    }
+
     // The plan's anchors run over the dataset's whole history.
     let mut last_time: Option<i64> = None;
     for td in &tables.tables {
@@ -640,44 +683,23 @@ pub fn training_table(
     };
 
     for (ent_row, &key) in etd.keys.iter().enumerate() {
-        // Candidate child rows per needed edge: this entity's rows in each child table.
-        let cand: Vec<Vec<usize>> = needed
-            .iter()
-            .map(|&(ei, cti)| {
-                let td = &tables.tables[cti];
-                let fks = td.fkeys.get(&ei).ok_or_else(|| QueryError::BadTableData {
-                    table: schema.tables[cti].name.clone(),
-                    reason: format!("no foreign keys for edge {ei}"),
-                })?;
-                Ok(td
-                    .keys
-                    .iter()
-                    .enumerate()
-                    .filter(|&(r, _)| fks[r] == key)
-                    .map(|(r, _)| r)
-                    .collect())
-            })
-            .collect::<Result<Vec<_>, QueryError>>()?;
-
         for (ai, &a) in anchor_times.iter().enumerate() {
             // The filter: an entity that fails it at this anchor contributes no row.
             if let Some(fr) = &f {
-                let times = times_of(tables, fr.table)?;
                 let values = fr
                     .data_col
                     .map(|dc| tables.tables[fr.table].columns[dc].as_slice());
-                let v = eval_condition(&cand[fr.slot], times, values, fr.cond, a);
+                let v = eval_condition(&links[fr.slot], key, values, fr.cond, a);
                 if !fr.cond.op.eval(v.of(&fr.cond.agg), fr.cond.constant) {
                     continue;
                 }
             }
 
             // The label over the forward window.
-            let times = times_of(tables, t.table)?;
             let values = t
                 .data_col
                 .map(|dc| tables.tables[t.table].columns[dc].as_slice());
-            let tv = eval_condition(&cand[t.slot], times, values, t.cond, a);
+            let tv = eval_condition(&links[t.slot], key, values, t.cond, a);
             let y = match &query.target {
                 Target::Numeric(_) => tv.of(&t.cond.agg),
                 Target::Binary(c) => {
@@ -700,16 +722,9 @@ pub fn training_table(
                         agg,
                     } => {
                         let (_, cti) = needed[*slot];
-                        let times = times_of(tables, cti)?;
                         let values = tables.tables[cti].columns[*data_col].as_slice();
-                        let lo = back.map(|s| i128::from(a) - i128::from(s));
-                        agg.pick(aggregate_naive(
-                            &cand[*slot],
-                            times,
-                            Some(values),
-                            lo,
-                            i128::from(a),
-                        ))
+                        let lo = back.map(|s| sat_i64(i128::from(a) - i128::from(s)));
+                        agg.pick(aggregate_links(&links[*slot], key, lo, a, Some(values)))
                     }
                 };
                 out.columns[fi].push(v);
@@ -750,6 +765,66 @@ impl TrainingTable {
     pub fn n_rows(&self) -> usize {
         self.y.len()
     }
+}
+
+// ─── Oracle (tests only) ────────────────────────────────────────────────────────
+
+/// The test oracle: aggregate the candidate rows by a plain scan, keeping those with
+/// `lo < t <= hi` (`lo` of `None` is all history). O(rows) time, O(1) space. Bounds are `i128`
+/// so no window arithmetic can overflow.
+#[cfg(test)]
+fn aggregate_naive(
+    rows: &[usize],
+    times: &[i64],
+    values: Option<&[f64]>,
+    lo: Option<i128>,
+    hi: i128,
+) -> AggValue {
+    let mut out = AggValue {
+        count: 0.0,
+        sum: 0.0,
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+    };
+    for &r in rows {
+        let t = i128::from(times[r]);
+        if lo.is_some_and(|l| t <= l) || t > hi {
+            continue;
+        }
+        out.count += 1.0;
+        if let Some(v) = values {
+            let x = v[r];
+            out.sum += x;
+            out.min = out.min.min(x);
+            out.max = out.max.max(x);
+        }
+    }
+    if out.count == 0.0 {
+        out.min = 0.0;
+        out.max = 0.0;
+    }
+    out
+}
+
+/// The oracle twin of [`eval_condition`]: the same window arithmetic, applied by a plain scan
+/// of candidate rows instead of the link store.
+#[cfg(test)]
+fn eval_condition_naive(
+    rows: &[usize],
+    times: &[i64],
+    values: Option<&[f64]>,
+    cond: &Condition,
+    anchor: i64,
+) -> AggValue {
+    let Window { start, end, unit } = cond.window;
+    let unit = i128::from(unit.seconds());
+    let lo = if start == ALL_HISTORY {
+        None
+    } else {
+        Some(i128::from(anchor) + i128::from(start) * unit)
+    };
+    let hi = i128::from(anchor) + i128::from(end) * unit;
+    aggregate_naive(rows, times, values, lo, hi)
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────────
@@ -1375,5 +1450,339 @@ mod tests {
                 .any(|(&e, &a)| e == 1 && a == 0),
             "the bounded filter refuses entity 1 at anchor day 0"
         );
+    }
+
+    // ─── Oracle parity ──────────────────────────────────────────────────────────────
+
+    /// xorshift64*, seeded deterministically; no dependency (the same generator
+    /// `apeiron::map::hashtrinity::link`'s own tests use).
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A seeded pseudo-random shop: 6 customers (one own numeric column), two child tables
+    /// (orders, clicks) with random parents, times over a 600-day span — so ties at anchors
+    /// and rows outside every window both occur — and random amounts.
+    fn random_tables(seed: u64) -> (Schema, Tables) {
+        let mut rng = Rng::new(seed);
+        let schema = Schema {
+            tables: vec![
+                TableDef {
+                    name: "customers".to_string(),
+                    primary_key: "customer_id".to_string(),
+                    time_column: Some("signup_at".to_string()),
+                    columns: vec![ColumnDef {
+                        name: "age".to_string(),
+                        kind: ColumnKind::Numeric,
+                    }],
+                },
+                TableDef {
+                    name: "orders".to_string(),
+                    primary_key: "order_id".to_string(),
+                    time_column: Some("ordered_at".to_string()),
+                    columns: vec![ColumnDef {
+                        name: "amount".to_string(),
+                        kind: ColumnKind::Numeric,
+                    }],
+                },
+                TableDef {
+                    name: "clicks".to_string(),
+                    primary_key: "click_id".to_string(),
+                    time_column: Some("at".to_string()),
+                    columns: vec![ColumnDef {
+                        name: "ms".to_string(),
+                        kind: ColumnKind::Numeric,
+                    }],
+                },
+            ],
+            edges: vec![
+                EdgeDef {
+                    src_table: "orders".to_string(),
+                    fkey: "customer_id".to_string(),
+                    dst_table: "customers".to_string(),
+                },
+                EdgeDef {
+                    src_table: "clicks".to_string(),
+                    fkey: "customer_id".to_string(),
+                    dst_table: "customers".to_string(),
+                },
+            ],
+        };
+        let mut customers = TableData {
+            times: Some(Vec::new()),
+            keys: Vec::new(),
+            columns: vec![Vec::new()],
+            fkeys: HashMap::new(),
+        };
+        for i in 0..6 {
+            customers
+                .times
+                .as_mut()
+                .expect("some")
+                .push(i as i64 * DAY - 6 * DAY);
+            customers.keys.push(i as u32);
+            customers.columns[0].push(20.0 + rng.below(50) as f64);
+        }
+        let mut child = |edge: usize, n_rows: usize| {
+            let mut td = TableData {
+                times: Some(Vec::new()),
+                keys: Vec::new(),
+                columns: vec![Vec::new()],
+                fkeys: HashMap::new(),
+            };
+            for r in 0..n_rows {
+                td.times
+                    .as_mut()
+                    .expect("some")
+                    .push((rng.below(600) as i64 - 200) * DAY);
+                td.keys.push(1000 + r as u32);
+                td.columns[0].push(rng.below(1000) as f64 / 10.0);
+                td.fkeys.entry(edge).or_default().push(rng.below(6) as u32);
+            }
+            td
+        };
+        let orders = child(0, 40);
+        let clicks = child(1, 25);
+        (
+            schema,
+            Tables {
+                tables: vec![customers, orders, clicks],
+            },
+        )
+    }
+
+    /// The oracle builder: `training_table`'s output with every window evaluated by a plain
+    /// scan of the entity's child rows instead of the link store. The resolution checks are
+    /// skipped: queries and tables here come from this module.
+    fn training_table_naive(
+        schema: &Schema,
+        tables: &Tables,
+        query: &PredictiveQuery,
+        plan: &AnchorPlan,
+    ) -> TrainingTable {
+        let entity_name = query.entity_table.as_str();
+        let eti = schema
+            .table_index(entity_name)
+            .expect("entity table in schema");
+        let etd = &tables.tables[eti];
+
+        // The needed edges: every edge into the entity table, in schema order (identical to
+        // the builder's order).
+        let needed: Vec<(usize, usize)> = schema
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|&(_, e)| e.dst_table == entity_name)
+            .map(|(ei, e)| (ei, schema.table_index(&e.src_table).expect("child table")))
+            .collect();
+
+        // Resolve target and filter to (child table, needed slot, data column).
+        let resolve = |cond: &Condition| -> (usize, usize, Option<usize>) {
+            let (tname, col) = split_fqn(cond.agg.column_fqn()).expect("table.column");
+            let ti = schema.table_index(tname).expect("table in schema");
+            let ei = schema
+                .edge_index(tname, entity_name)
+                .expect("edge to the entity");
+            let slot = needed
+                .iter()
+                .position(|&(e, _)| e == ei)
+                .expect("edge in needed");
+            let dc = if col == "*" {
+                assert!(!cond.agg.reads_column(), "table.* is COUNT only");
+                None
+            } else {
+                Some(schema.numeric_data_pos(ti, col).expect("numeric column"))
+            };
+            (ti, slot, dc)
+        };
+        let t_cond = query.target.condition();
+        let (t_ti, t_slot, t_dc) = resolve(t_cond);
+        let f_res = query.entity_filter.as_ref().map(|c| (resolve(c), c));
+
+        // Anchors and stages, identically to the builder.
+        let last_time = tables
+            .tables
+            .iter()
+            .filter_map(|td| td.times.as_ref())
+            .flatten()
+            .copied()
+            .max()
+            .expect("some table has times");
+        let anchor_times = anchors(plan, last_time);
+        let stages = plan.stages(&anchor_times).expect("valid fractions");
+
+        // The feature sources, in the builder's order.
+        enum Src {
+            Own(usize),
+            Edge {
+                slot: usize,
+                dc: usize,
+                back: Option<i64>,
+                agg: WinAgg,
+            },
+        }
+        let mut srcs: Vec<Src> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (pos, &col) in schema.numeric_columns(eti).iter().enumerate() {
+            names.push(format!(
+                "{entity_name}.{}",
+                schema.tables[eti].columns[col].name
+            ));
+            srcs.push(Src::Own(pos));
+        }
+        for (slot, &(_, cti)) in needed.iter().enumerate() {
+            let cname = &schema.tables[cti].name;
+            let ncols: Vec<&str> = schema
+                .numeric_columns(cti)
+                .iter()
+                .map(|&c| schema.tables[cti].columns[c].name.as_str())
+                .collect();
+            for (wname, back) in BACKWARD_WINDOWS {
+                for (dc, colname) in ncols.iter().enumerate() {
+                    for agg in WinAgg::ALL {
+                        names.push(format!("{cname}.{colname}_{}_{}", agg.name(), wname));
+                        srcs.push(Src::Edge {
+                            slot,
+                            dc,
+                            back,
+                            agg,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut out = TrainingTable {
+            columns: vec![Vec::new(); srcs.len()],
+            feature_names: names,
+            ..TrainingTable::default()
+        };
+
+        // Candidate child rows per entity per edge, by scan — the oracle's cut. The rows are
+        // ordered time-ascending with ties child-ascending, the link fold's own order, so the
+        // f64 sums are bit-identical.
+        let oracle_cands = |key: u32| -> Vec<Vec<usize>> {
+            needed
+                .iter()
+                .map(|&(ei, cti)| {
+                    let td = &tables.tables[cti];
+                    let fks = &td.fkeys[&ei];
+                    let times = td.times.as_deref().expect("times");
+                    let mut rows: Vec<usize> =
+                        (0..td.keys.len()).filter(|&r| fks[r] == key).collect();
+                    rows.sort_by_key(|&r| (times[r], r));
+                    rows
+                })
+                .collect()
+        };
+
+        for (ent_row, &key) in etd.keys.iter().enumerate() {
+            let cands = oracle_cands(key);
+            for (ai, &a) in anchor_times.iter().enumerate() {
+                if let Some(((ti, slot, dc), cond)) = &f_res {
+                    let times = tables.tables[*ti].times.as_deref().expect("times");
+                    let values = dc.map(|d| tables.tables[*ti].columns[d].as_slice());
+                    let v = eval_condition_naive(&cands[*slot], times, values, cond, a);
+                    if !cond.op.eval(v.of(&cond.agg), cond.constant) {
+                        continue;
+                    }
+                }
+
+                let times = tables.tables[t_ti].times.as_deref().expect("times");
+                let values = t_dc.map(|d| tables.tables[t_ti].columns[d].as_slice());
+                let tv = eval_condition_naive(&cands[t_slot], times, values, t_cond, a);
+                let y = match &query.target {
+                    Target::Numeric(_) => tv.of(&t_cond.agg),
+                    Target::Binary(c) => {
+                        if c.op.eval(tv.of(&c.agg), c.constant) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+
+                for (fi, s) in srcs.iter().enumerate() {
+                    let v = match s {
+                        Src::Own(pos) => etd.columns[*pos][ent_row],
+                        Src::Edge {
+                            slot,
+                            dc,
+                            back,
+                            agg,
+                        } => {
+                            let (_, cti) = needed[*slot];
+                            let td = &tables.tables[cti];
+                            let times = td.times.as_deref().expect("times");
+                            let values = td.columns[*dc].as_slice();
+                            let lo = back.map(|s| i128::from(a) - i128::from(s));
+                            agg.pick(aggregate_naive(
+                                &cands[*slot],
+                                times,
+                                Some(values),
+                                lo,
+                                i128::from(a),
+                            ))
+                        }
+                    };
+                    out.columns[fi].push(v);
+                }
+
+                out.y.push(y);
+                out.stage.push(stages[ai]);
+                out.entities.push(key);
+                out.anchors.push(a);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn link_store_matches_the_naive_oracle() {
+        let (schema, tables) = random_tables(0x5EED);
+        let plan = AnchorPlan {
+            horizon: 10 * DAY,
+            spacing: 5 * DAY,
+            first: -200 * DAY,
+            train_fraction: 0.5,
+            valid_fraction: 0.25,
+        };
+        for text in [
+            "predict count(orders.*, 0, 30) > 0 for each customers.customer_id \
+             where count(orders.*, -inf, 0) > 0",
+            "predict sum(orders.amount, 0, 90, hours) >= 5.5 for each customers.customer_id \
+             where sum(clicks.ms, -168, 0, hours) > 1.0",
+        ] {
+            let q = parse(text, &schema).expect("the random query must parse");
+            let got = training_table(&schema, &tables, &q, &plan)
+                .expect("the link-store build must succeed");
+            let want = training_table_naive(&schema, &tables, &q, &plan);
+            assert_eq!(
+                got.feature_names, want.feature_names,
+                "names differ: {text}"
+            );
+            assert_eq!(got.columns, want.columns, "feature columns differ: {text}");
+            assert_eq!(got.y, want.y, "labels differ: {text}");
+            assert_eq!(got.stage, want.stage, "stages differ: {text}");
+            assert_eq!(got.entities, want.entities, "entities differ: {text}");
+            assert_eq!(got.anchors, want.anchors, "anchors differ: {text}");
+        }
     }
 }

@@ -9,8 +9,9 @@
 //!   [`SplitStage`](table::SplitStage) split, and
 //!   [`training_table`](table::training_table) with the point-in-time windows of the slice.
 //!
-//! The window scan in `table` is the naive oracle; the link-store path replaces it behind the
-//! same signature.
+//! The window scan in `table` stays (compiled for the tests) as the oracle the parity test
+//! checks the link-store path against; windows are cut through one
+//! `apeiron::map::hashtrinity::Links` per edge into the entity table.
 
 pub mod query;
 pub mod table;
