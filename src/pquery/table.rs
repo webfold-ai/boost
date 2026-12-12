@@ -912,19 +912,25 @@ pub fn training_table_with(
     let stages = plan.stages(&anchor_times)?;
 
     let mut out = TrainingTable {
-        columns: (0..specs.len()).map(|_| Vec::new()).collect(),
+        // Every column reserves its row bound up front: entities x anchors. The columns
+        // fill in lockstep (one push each per row), so per-column growth doubling would
+        // otherwise hold up to twice the emitted length in capacity across the whole
+        // loop — on rel-stack c2-all4 that slack was ~5 GiB on top of a ~5 GiB table,
+        // and both desktop runs crossed their ceiling inside the row loop. The bound is
+        // exact when no entity filter drops rows; a filter only leaves the columns
+        // over-reserved, never past the growth slack it replaces. Push order and values
+        // are unchanged.
+        columns: (0..specs.len())
+            .map(|_| Vec::with_capacity(etd.keys.len().saturating_mul(anchor_times.len())))
+            .collect(),
         feature_names: specs.iter().map(|s| s.name.clone()).collect(),
         ..TrainingTable::default()
     };
 
     let et_times = etd.times.as_deref();
-    // The path family's bookkeeping: the output row of each (entity, anchor) pair and the
-    // rows of each anchor, for the per-anchor pass below the row loop to accumulate into.
-    let mut row_of: Vec<Vec<usize>> = if features.path {
-        vec![vec![usize::MAX; anchor_times.len()]; etd.keys.len()]
-    } else {
-        Vec::new()
-    };
+    // The path family's bookkeeping: the rows of each anchor. The per-anchor pass below
+    // the row loop walks them for its avg fixups, and fills and clears its reused
+    // key -> output row map with them; no per-(entity, anchor) matrix is kept.
     let mut rows_at: Vec<Vec<usize>> = if features.path {
         vec![Vec::new(); anchor_times.len()]
     } else {
@@ -1016,7 +1022,6 @@ pub fn training_table_with(
             out.entities.push(key);
             out.anchors.push(a);
             if features.path {
-                row_of[ent_row][ai] = row_i;
                 rows_at[ai].push(row_i);
             }
         }
@@ -1030,23 +1035,28 @@ pub fn training_table_with(
     // in table order, so the f64 sums match a plain scan's bit for bit.
     if features.path {
         let max_key = etd.keys.iter().copied().max().map_or(0, |m| m as usize);
-        let mut ent_row_of_key = vec![usize::MAX; max_key + 1];
-        for (er, &k) in etd.keys.iter().enumerate() {
-            ent_row_of_key[k as usize] = er;
-        }
-        let pos_of_key: Vec<Vec<usize>> = needed
+        // The output row of the entity that owns a key, reused per anchor: `rows_at[ai]`
+        // lists anchor `ai`'s rows in entity order, one per entity row, so the fill is a
+        // function, and only this anchor's cells are ever read. The old bookkeeping was
+        // an entity x anchor matrix holding one 8-byte cell per (entity, anchor) pair
+        // for the same reads.
+        let mut row_of_key: Vec<usize> = vec![usize::MAX; max_key + 1];
+        let pos_of_key: Vec<Vec<u32>> = needed
             .iter()
             .map(|&(_, cti)| {
                 let td = &tables.tables[cti];
                 let m = td.keys.iter().copied().max().map_or(0, |mm| mm as usize);
-                let mut p = vec![usize::MAX; m + 1];
+                let mut p = vec![u32::MAX; m + 1];
                 for (r, &k) in td.keys.iter().enumerate() {
-                    p[k as usize] = r;
+                    p[k as usize] = u32::try_from(r).expect("child rows fit u32");
                 }
                 p
             })
             .collect();
         for (ai, &a) in anchor_times.iter().enumerate() {
+            for &row in &rows_at[ai] {
+                row_of_key[out.entities[row] as usize] = row;
+            }
             for pair in &path_pairs {
                 let gtd = &tables.tables[pair.g_table];
                 let g_times = gtd
@@ -1071,16 +1081,12 @@ pub fn training_table_with(
                     let Some(&c_pos) = pos_of.get(g_fks[r] as usize) else {
                         continue; // a dangling foreign key owns no child row
                     };
-                    if c_pos == usize::MAX || c_times[c_pos] > a {
+                    if c_pos == u32::MAX || c_times[c_pos as usize] > a {
                         continue;
                     }
-                    let Some(&er) = ent_row_of_key.get(c_fks[c_pos] as usize) else {
+                    let Some(&row) = row_of_key.get(c_fks[c_pos as usize] as usize) else {
                         continue; // a dangling entity key owns no entity
                     };
-                    if er == usize::MAX {
-                        continue;
-                    }
-                    let row = row_of[er][ai];
                     if row == usize::MAX {
                         continue;
                     }
@@ -1120,6 +1126,9 @@ pub fn training_table_with(
                     }
                 }
             }
+            for &row in &rows_at[ai] {
+                row_of_key[out.entities[row] as usize] = usize::MAX;
+            }
         }
     }
 
@@ -1151,6 +1160,37 @@ impl TrainingTable {
     pub fn n_rows(&self) -> usize {
         self.y.len()
     }
+}
+
+/// Bin a training table's columns straight into the training and validation vectors: per
+/// column, quantile edges fit on the column's training rows
+/// ([`fit_quantile_edges`](crate::fit_quantile_edges)), then the train rows binned in
+/// `train_idx` order and the valid rows in `valid_idx` order with those edges
+/// ([`apply_quantile_edges`](crate::apply_quantile_edges)), then the raw column released —
+/// on return every `columns[f]` is empty. This is the counted-run contract of
+/// `examples/h2h_arm`: `apply_quantile_edges` maps each value on its own, so the two
+/// vectors are the plain two-step path's (bin every row with the same edges, then slice
+/// the stages out) with the rows of no other stage materialised.
+#[must_use]
+pub fn binned_train_valid(
+    columns: &mut [Vec<f64>],
+    train_idx: &[usize],
+    valid_idx: &[usize],
+    n_bins: u32,
+) -> (Vec<Vec<f64>>, Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let mut edges = Vec::with_capacity(columns.len());
+    let mut train_bins = Vec::with_capacity(columns.len());
+    let mut valid_bins = Vec::with_capacity(columns.len());
+    for col in columns.iter_mut() {
+        let train_col: Vec<f64> = train_idx.iter().map(|&i| col[i]).collect();
+        let e = crate::fit_quantile_edges(&train_col, n_bins);
+        train_bins.push(crate::apply_quantile_edges(&train_col, &e));
+        let valid_col: Vec<f64> = valid_idx.iter().map(|&i| col[i]).collect();
+        valid_bins.push(crate::apply_quantile_edges(&valid_col, &e));
+        edges.push(e);
+        std::mem::take(col);
+    }
+    (edges, train_bins, valid_bins)
 }
 
 // ─── Oracle (tests only) ────────────────────────────────────────────────────────
@@ -2614,5 +2654,48 @@ mod tests {
         )
         .expect_err("age needs users' times");
         assert!(matches!(err, QueryError::MissingTimeColumn { .. }));
+    }
+
+    /// The binning contract `examples/h2h_arm` runs on: binning straight into the train
+    /// and valid vectors equals the plain two-step path — edges fit on the train rows,
+    /// every row binned with them, train and valid sliced out — and the raw column is
+    /// released once its bins exist.
+    #[test]
+    fn binned_train_valid_matches_the_two_step_path() {
+        let (_q, mut tt) = filtered_query();
+        let n_bins = 4;
+        let train_idx: Vec<usize> = (0..tt.n_rows())
+            .filter(|&i| tt.stage[i] == SplitStage::Train)
+            .collect();
+        let valid_idx: Vec<usize> = (0..tt.n_rows())
+            .filter(|&i| tt.stage[i] == SplitStage::Valid)
+            .collect();
+
+        // The plain two-step path, on columns that keep their raw values.
+        let mut plain_edges = Vec::with_capacity(tt.columns.len());
+        let mut full_bins = Vec::with_capacity(tt.columns.len());
+        for col in &tt.columns {
+            let train_col: Vec<f64> = train_idx.iter().map(|&i| col[i]).collect();
+            let e = crate::fit_quantile_edges(&train_col, n_bins);
+            full_bins.push(crate::apply_quantile_edges(col, &e));
+            plain_edges.push(e);
+        }
+        let slice = |idx: &[usize]| -> Vec<Vec<u32>> {
+            full_bins
+                .iter()
+                .map(|c| idx.iter().map(|&i| c[i]).collect())
+                .collect()
+        };
+
+        let (edges, train_bins, valid_bins) =
+            binned_train_valid(&mut tt.columns, &train_idx, &valid_idx, n_bins);
+        assert_eq!(edges, plain_edges);
+        assert_eq!(train_bins, slice(&train_idx));
+        assert_eq!(valid_bins, slice(&valid_idx));
+        assert_eq!(train_bins[0].len(), train_idx.len());
+        assert_eq!(valid_bins[0].len(), valid_idx.len());
+        assert_eq!(train_bins.len(), tt.feature_names.len());
+        // Every raw column was released as soon as its bins existed.
+        assert!(tt.columns.iter().all(Vec::is_empty));
     }
 }
