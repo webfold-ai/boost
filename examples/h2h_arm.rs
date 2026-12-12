@@ -13,10 +13,12 @@
 //! the protocol's space: `max_depth` 4/6, `learning_rate` 0.05/0.1, `lambda`
 //! 1/10, `n_rounds` 300), `train` (the best space entry with early stopping,
 //! patience 20, on the time-ordered validation stage). The raw `f64` feature
-//! columns are freed as soon as each is binned — `full_bins` is built column by
-//! column with `std::mem::take` — because the counted run sits under a 10 GB
-//! memory cap and rows × features × 12 bytes is what carrying both at once
-//! costs. Peak RSS, the
+//! columns are freed as soon as each is binned — each column's quantile edges
+//! are fit on the train rows and the train and valid rows are binned straight
+//! into their own vectors ([`boost::pquery::table::binned_train_valid`]), the
+//! training table's test rows never binned: the scoring table reads the same
+//! edges. The raw tables move into the builder's `Tables` rather than being
+//! cloned beside the originals. Peak RSS, the
 //! one-minute load average and the GPU memory in use are printed with each
 //! stage and written to `record.json`; the final model's score on the
 //! validation rows prints as `VALID_METRIC` (`roc_auc` for a binary target,
@@ -63,9 +65,9 @@ use boost::plan::{self, EarlyStop, Plan, SearchSpace};
 use boost::pquery::{
     AnchorPlan, ColumnDef, ColumnKind, EdgeDef, Schema, SplitStage, TableData, TableDef, Tables,
     TrainingTable, anchors, parse,
-    table::{FeatureSet, training_table_with},
+    table::{FeatureSet, binned_train_valid, training_table_with},
 };
-use boost::{Loss, apply_quantile_edges, fit_quantile_edges};
+use boost::{Loss, apply_quantile_edges};
 
 const DAY: i64 = 86_400;
 /// Nudges a fraction cut between two adjacent anchors: [`AnchorPlan::stages`]
@@ -833,7 +835,7 @@ fn main() {
 
     // load: every schema table read here — dense u32 keys, epoch-second times.
     let t = Instant::now();
-    let loaded = load_all(&schema, &data_dir);
+    let mut loaded = load_all(&schema, &data_dir);
     stage("load", t.elapsed());
     let load_s = t.elapsed().as_secs_f64();
 
@@ -917,13 +919,19 @@ fn main() {
         .table_index(&spec.entity_table)
         .unwrap_or_else(|| panic!("schema: no entity table {}", spec.entity_table));
     let t = Instant::now();
+    // The tables move into `Tables`: no second copy of the raw data sits beside
+    // the originals while the training table builds. The entity table's times
+    // (the as-of cuts read them) are kept beside the moved data; its raw keys
+    // come back out for the prediction write.
+    let et_times = loaded[eti].data.times.clone();
+    let raw_keys = std::mem::take(&mut loaded[eti].raw_keys);
     let tables = Tables {
-        tables: loaded.iter().map(|l| l.data.clone()).collect(),
+        tables: loaded.into_iter().map(|l| l.data).collect(),
     };
     let tt_raw = training_table_with(&schema, &tables, &query, &plan_a, &families)
         .expect("the training table must build");
     let n_raw = tt_raw.n_rows();
-    let mut tt = asof_table(tt_raw, loaded[eti].data.times.as_deref());
+    let mut tt = asof_table(tt_raw, et_times.as_deref());
     stage("train_table", t.elapsed());
     println!(
         "ASOF_CUT training {}/{} rows kept (entity time at or before its anchor)",
@@ -972,36 +980,23 @@ fn main() {
         base_plan.n_bins, base_plan.lambda, base_plan.alpha, base_plan.min_rows_leaf
     );
 
-    // Quantile edges fit on the train stage only; every row binned with them
-    // so valid rows and (later) test rows read the same cuts.
+    // Quantile edges fit on the train stage only; valid rows and (later) the
+    // scoring table's rows read the same cuts.
     let train_idx: Vec<usize> = (0..tt.n_rows())
         .filter(|&i| tt.stage[i] == SplitStage::Train)
         .collect();
     let valid_idx: Vec<usize> = (0..tt.n_rows())
         .filter(|&i| tt.stage[i] == SplitStage::Valid)
         .collect();
-    let mut edges: Vec<Vec<f64>> = Vec::with_capacity(tt.columns.len());
-    let mut full_bins: Vec<Vec<u32>> = Vec::with_capacity(tt.columns.len());
-    // Column by column, and the raw f64 column is taken out as soon as its bins
-    // exist: the counted run sits under a 10 GB memory cap, and rows x features
-    // x 12 bytes is what carrying both at once costs. `stage`, `y`,
-    // `feature_names` and the row count stay; nothing after this loop reads the
-    // raw columns.
-    for col in tt.columns.iter_mut() {
-        let train_col: Vec<f64> = train_idx.iter().map(|&i| col[i]).collect();
-        let e = fit_quantile_edges(&train_col, base_plan.n_bins);
-        full_bins.push(apply_quantile_edges(col, &e));
-        edges.push(e);
-        std::mem::take(col);
-    }
-    let slice = |idx: &[usize]| {
-        full_bins
-            .iter()
-            .map(|c| idx.iter().map(|&i| c[i]).collect())
-            .collect()
-    };
-    let train_bins: Vec<Vec<u32>> = slice(&train_idx);
-    let valid_bins: Vec<Vec<u32>> = slice(&valid_idx);
+    // The raw f64 columns are binned straight into the train and valid vectors,
+    // edges fit on the train rows, and each column is released the moment its
+    // bins exist — the two-step path's values (bin every row with the same
+    // edges, then slice) without the all-rows bin vector or a second copy of
+    // the stage rows. The training table's test rows are never binned: the
+    // scoring table below reads the same edges. `stage`, `y`, `feature_names`
+    // and the row count stay; nothing after this reads the raw columns.
+    let (edges, train_bins, valid_bins) =
+        binned_train_valid(&mut tt.columns, &train_idx, &valid_idx, base_plan.n_bins);
     let y_train: Vec<f64> = train_idx.iter().map(|&i| tt.y[i]).collect();
     let y_valid: Vec<f64> = valid_idx.iter().map(|&i| tt.y[i]).collect();
 
@@ -1091,13 +1086,12 @@ fn main() {
     let score_tt = training_table_with(&schema, &tables, &query, &score_plan, &families)
         .expect("the scoring table must build");
     let n_raw = score_tt.n_rows();
-    let score_tt = asof_table(score_tt, loaded[eti].data.times.as_deref());
+    let score_tt = asof_table(score_tt, et_times.as_deref());
     println!(
         "ASOF_CUT scoring {}/{} rows kept (entity time at or before the test anchor)",
         score_tt.n_rows(),
         n_raw
     );
-    let raw_keys = &loaded[eti].raw_keys;
     assert_eq!(
         score_tt.columns.len(),
         edges.len(),
