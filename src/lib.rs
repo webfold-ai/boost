@@ -91,6 +91,10 @@ use apeiron::map::hashtrinity::{Monoid, Regen, Table};
 
 pub mod quant;
 
+pub mod model_file;
+
+pub use model_file::ModelFileError;
+
 /// The per-row/per-bin `(Σgrad, Σhess)` ledger — a leaf's accumulated first- and second-order
 /// statistics. A commutative [`Monoid`]: folding rows in any order (any thread, any schedule)
 /// lands the same ledger — the streaming law's "certify once, read at any schedule"
@@ -665,30 +669,37 @@ impl TreeNode {
         }
     }
 
-    /// Read one [`TreeNode`] (and, for a `Split`, its whole subtree) from `bytes` starting at
-    /// `pos`, advancing `pos` past what was consumed.
-    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<TreeNode, String> {
-        if *pos >= bytes.len() {
-            return Err("TreeNode::from_bytes: unexpected end of buffer".to_string());
-        }
-        let tag = bytes[*pos];
-        *pos += 1;
-        match tag {
+    /// Read one [`TreeNode`] (and, for a `Split`, its whole subtree) from the file's reader,
+    /// which has already consumed the container header. Every field read is checked, so a
+    /// short or damaged body is a [`ModelFileError`], never a panic. The `missing_goes_left`
+    /// byte is strict — the format only ever writes `0` or `1`.
+    fn from_bytes(r: &mut model_file::Reader<'_>) -> Result<TreeNode, ModelFileError> {
+        let at = r.pos();
+        match r.u8()? {
             0 => {
-                let value = f64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap());
-                *pos += 8;
+                let value = r.f64()?;
                 Ok(TreeNode::Leaf { value })
             }
             1 => {
                 let feature =
-                    u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap()) as usize;
-                *pos += 8;
-                let bin = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
-                *pos += 4;
-                let missing_goes_left = bytes[*pos] != 0;
-                *pos += 1;
-                let left = Box::new(TreeNode::from_bytes(bytes, pos)?);
-                let right = Box::new(TreeNode::from_bytes(bytes, pos)?);
+                    usize::try_from(r.u64()?).map_err(|_| ModelFileError::InvalidShape {
+                        offset: at + 1,
+                        reason: "feature index does not fit usize",
+                    })?;
+                let bin = r.u32()?;
+                let missing_at = r.pos();
+                let missing_goes_left = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(ModelFileError::InvalidTag {
+                            offset: missing_at,
+                            value: other,
+                        });
+                    }
+                };
+                let left = Box::new(TreeNode::from_bytes(r)?);
+                let right = Box::new(TreeNode::from_bytes(r)?);
                 Ok(TreeNode::Split {
                     feature,
                     bin,
@@ -697,7 +708,10 @@ impl TreeNode {
                     right,
                 })
             }
-            other => Err(format!("TreeNode::from_bytes: unknown tag {other}")),
+            other => Err(ModelFileError::InvalidTag {
+                offset: at,
+                value: other,
+            }),
         }
     }
 
@@ -1327,12 +1341,14 @@ impl GbmModel {
         }
     }
 
-    /// Hand-rolled serialization (no serde): tree count, each tree ([`TreeNode::to_bytes`]),
+    /// Hand-rolled serialization (no serde): the [`model_file`] container header — magic
+    /// `BSM1`, version, total length — then tree count, each tree ([`TreeNode::to_bytes`]),
     /// then `learning_rate`/`base_score` (f64 LE) and a 1-byte `loss` tag. The trees ARE the
     /// model (this file's own words above), so this is the whole model — nothing else to save.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        model_file::write_header(&mut out);
         out.extend_from_slice(&(self.trees.len() as u32).to_le_bytes());
         for t in &self.trees {
             t.to_bytes(&mut out);
@@ -1343,34 +1359,34 @@ impl GbmModel {
             Loss::Squared => 0,
             Loss::Logistic => 1,
         });
+        model_file::patch_length(&mut out);
         out
     }
 
-    /// Read a [`GbmModel`] written by [`Self::to_bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 4 {
-            return Err(
-                "GbmModel::from_bytes: fewer than 4 bytes (missing tree count)".to_string(),
-            );
-        }
-        let n = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let mut pos = 4;
-        let mut trees = Vec::with_capacity(n);
+    /// Read a [`GbmModel`] written by [`Self::to_bytes`]. Every field goes through the checked
+    /// [`model_file::Reader`], so a truncated, damaged or foreign byte string comes back as a
+    /// [`ModelFileError`] instead of a panic.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ModelFileError> {
+        let mut r = model_file::open(bytes)?;
+        let n = r.u32()?;
+        let mut trees = Vec::new();
         for _ in 0..n {
-            trees.push(TreeNode::from_bytes(bytes, &mut pos)?);
+            trees.push(TreeNode::from_bytes(&mut r)?);
         }
-        if bytes.len() < pos + 8 + 8 + 1 {
-            return Err(
-                "GbmModel::from_bytes: truncated learning_rate/base_score/loss tail".to_string(),
-            );
-        }
-        let learning_rate = f64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        let base_score = f64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
-        let loss = match bytes[pos + 16] {
+        let learning_rate = r.f64()?;
+        let base_score = r.f64()?;
+        let loss_at = r.pos();
+        let loss = match r.u8()? {
             0 => Loss::Squared,
             1 => Loss::Logistic,
-            other => return Err(format!("GbmModel::from_bytes: unknown loss tag {other}")),
+            other => {
+                return Err(ModelFileError::InvalidTag {
+                    offset: loss_at,
+                    value: other,
+                });
+            }
         };
+        r.finish()?;
         Ok(GbmModel {
             trees,
             learning_rate,
@@ -1606,12 +1622,13 @@ impl MulticlassGbmModel {
         softmax(&self.predict_row(row_bins))
     }
 
-    /// Hand-rolled serialization, [`GbmModel::to_bytes`]'s own shape repeated per class: class
-    /// count, then each class's tree count and trees, then `learning_rate` and each class's
-    /// `base_score`.
+    /// Hand-rolled serialization, [`GbmModel::to_bytes`]'s own shape repeated per class under
+    /// the same [`model_file`] container header: class count, then each class's tree count and
+    /// trees, then `learning_rate` and each class's `base_score`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        model_file::write_header(&mut out);
         out.extend_from_slice(&(self.trees.len() as u32).to_le_bytes());
         for class_trees in &self.trees {
             out.extend_from_slice(&(class_trees.len() as u32).to_le_bytes());
@@ -1623,38 +1640,32 @@ impl MulticlassGbmModel {
         for &b in &self.base_scores {
             out.extend_from_slice(&b.to_le_bytes());
         }
+        model_file::patch_length(&mut out);
         out
     }
 
-    /// Read a [`MulticlassGbmModel`] written by [`Self::to_bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let bad = || "MulticlassGbmModel::from_bytes: truncated input".to_string();
-        if bytes.len() < 4 {
-            return Err(bad());
-        }
-        let n_classes = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let mut pos = 4;
-        let mut trees = Vec::with_capacity(n_classes);
+    /// Read a [`MulticlassGbmModel`] written by [`Self::to_bytes`]. Every field goes through
+    /// the checked [`model_file::Reader`]; the per-class `base_score`s are read one at a time,
+    /// with no `n_classes * 8` arithmetic on file-supplied counts, so a truncated, damaged or
+    /// foreign byte string is a [`ModelFileError`], never a panic.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ModelFileError> {
+        let mut r = model_file::open(bytes)?;
+        let n_classes = r.u32()?;
+        let mut trees = Vec::new();
         for _ in 0..n_classes {
-            if bytes.len() < pos + 4 {
-                return Err(bad());
-            }
-            let n_trees = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            let mut class_trees = Vec::with_capacity(n_trees);
+            let n_trees = r.u32()?;
+            let mut class_trees = Vec::new();
             for _ in 0..n_trees {
-                class_trees.push(TreeNode::from_bytes(bytes, &mut pos)?);
+                class_trees.push(TreeNode::from_bytes(&mut r)?);
             }
             trees.push(class_trees);
         }
-        if bytes.len() < pos + 8 + n_classes * 8 {
-            return Err(bad());
+        let learning_rate = r.f64()?;
+        let mut base_scores = Vec::new();
+        for _ in 0..n_classes {
+            base_scores.push(r.f64()?);
         }
-        let learning_rate = f64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-        let base_scores: Vec<f64> = (0..n_classes)
-            .map(|i| f64::from_le_bytes(bytes[pos + i * 8..pos + i * 8 + 8].try_into().unwrap()))
-            .collect();
+        r.finish()?;
         Ok(MulticlassGbmModel {
             trees,
             learning_rate,
@@ -2328,5 +2339,262 @@ mod tests {
         assert_eq!(model.learning_rate, model2.learning_rate);
         assert_eq!(model.base_scores, model2.base_scores);
         assert_eq!(model.trees.len(), model2.trees.len());
+    }
+
+    // ── model file container: behavior and edges ─────────────────────────────────────
+
+    /// One stump: two leaves, so the file is small enough to prefix-test at every length.
+    fn tiny_model() -> GbmModel {
+        GbmModel {
+            trees: vec![TreeNode::Split {
+                feature: 0,
+                bin: 1,
+                missing_goes_left: true,
+                left: Box::new(TreeNode::Leaf { value: 0.25 }),
+                right: Box::new(TreeNode::Leaf { value: -1.5 }),
+            }],
+            learning_rate: 0.3,
+            base_score: 0.1,
+            loss: Loss::Logistic,
+        }
+    }
+
+    /// Two classes, one and two trees — the smallest multiclass file that exercises the
+    /// per-class counts.
+    fn tiny_multiclass() -> MulticlassGbmModel {
+        MulticlassGbmModel {
+            trees: vec![
+                vec![TreeNode::Leaf { value: 0.5 }],
+                vec![
+                    TreeNode::Leaf { value: -0.5 },
+                    TreeNode::Leaf { value: 2.0 },
+                ],
+            ],
+            learning_rate: 0.2,
+            base_scores: vec![0.1, 0.2],
+        }
+    }
+
+    /// A copy of `bytes` with one run of bytes replaced at `at`.
+    fn patched(bytes: &[u8], at: usize, with: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out[at..at + with.len()].copy_from_slice(with);
+        out
+    }
+
+    /// A `u64` little-endian literal, for header patches in the tests.
+    fn le_u64(v: u64) -> [u8; 8] {
+        v.to_le_bytes()
+    }
+
+    #[test]
+    fn files_carry_the_container_header() {
+        let bytes = tiny_model().to_bytes();
+        assert_eq!(&bytes[0..4], b"BSM1");
+        assert_eq!(&bytes[4..8], &1u32.to_le_bytes());
+        assert_eq!(&bytes[8..16], &(bytes.len() as u64).to_le_bytes());
+    }
+
+    #[test]
+    fn every_prefix_of_a_valid_file_is_an_error_never_a_panic() {
+        let bytes = tiny_model().to_bytes();
+        assert!(bytes.len() > 16);
+        for len in 0..bytes.len() {
+            let got = GbmModel::from_bytes(&bytes[..len]);
+            assert!(
+                got.is_err(),
+                "GbmModel prefix of length {len} parsed as a model"
+            );
+        }
+
+        let bytes = tiny_multiclass().to_bytes();
+        for len in 0..bytes.len() {
+            let got = MulticlassGbmModel::from_bytes(&bytes[..len]);
+            assert!(
+                got.is_err(),
+                "MulticlassGbmModel prefix of length {len} parsed as a model"
+            );
+        }
+    }
+
+    /// xorshift64*: a seeded pseudo-random source, so the test is deterministic with no new
+    /// dependency.
+    fn xorshift64(state: &mut u64) -> u64 {
+        let x = *state;
+        let x = x ^ (x << 13);
+        let x = x ^ (x >> 7);
+        let x = x ^ (x << 17);
+        *state = x;
+        x
+    }
+
+    fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            out.extend_from_slice(&xorshift64(&mut state).to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn random_bytes_are_an_error_or_a_valid_model_never_a_panic() {
+        for seed in [0xfeed_u64, 0xbeef, 0x5eed] {
+            for len in [0usize, 1, 15, 16, 17, 31, 69, 200, 4096] {
+                let bytes = random_bytes(seed, len);
+                // The container is canonical: a model that parses re-serializes to the very
+                // bytes it came from.
+                if let Ok(model) = GbmModel::from_bytes(&bytes) {
+                    assert_eq!(model.to_bytes(), bytes, "seed {seed} len {len}");
+                }
+                if let Ok(model) = MulticlassGbmModel::from_bytes(&bytes) {
+                    assert_eq!(model.to_bytes(), bytes, "seed {seed} len {len}");
+                }
+            }
+        }
+    }
+
+    /// Byte offsets of every one-byte tag in a `GbmModel` file: each node's tag (walking the
+    /// depth-first body) and the trailing loss tag.
+    fn gbm_tag_offsets(bytes: &[u8]) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut pos = 20; // header (16) + tree count (4)
+        walk_node_tags(bytes, &mut pos, &mut out);
+        out.push(bytes.len() - 1); // the loss tag, the file's last byte
+        out
+    }
+
+    /// Collect a node's tag offset and recurse depth-first, mirroring `TreeNode::to_bytes`'s
+    /// layout: leaf = tag + f64; split = tag + feature + bin + missing byte.
+    fn walk_node_tags(bytes: &[u8], pos: &mut usize, out: &mut Vec<usize>) {
+        out.push(*pos);
+        match bytes[*pos] {
+            0 => *pos += 9,
+            1 => {
+                *pos += 14;
+                walk_node_tags(bytes, pos, out);
+                walk_node_tags(bytes, pos, out);
+            }
+            other => panic!("test helper walked a non-node byte {other} at {}", *pos - 1),
+        }
+    }
+
+    #[test]
+    fn flipping_any_tag_byte_is_an_error() {
+        let bytes = tiny_model().to_bytes();
+        let offsets = gbm_tag_offsets(&bytes);
+        assert_eq!(offsets.len(), 4); // root split, two leaf tags, loss tag
+        for at in offsets {
+            let mut flipped = bytes.clone();
+            flipped[at] ^= 0xff;
+            match GbmModel::from_bytes(&flipped) {
+                Err(ModelFileError::InvalidTag { offset, .. }) => assert_eq!(offset, at),
+                other => panic!("tag flip at {at}: expected InvalidTag, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn flipping_any_node_tag_in_a_multiclass_file_is_an_error() {
+        let bytes = tiny_multiclass().to_bytes();
+        let mut offsets = Vec::new();
+        let mut pos = 20; // header (16) + class count (4)
+        for class_trees in &tiny_multiclass().trees {
+            pos += 4; // the class's tree count
+            for _ in 0..class_trees.len() {
+                walk_node_tags(&bytes, &mut pos, &mut offsets);
+            }
+        }
+        assert_eq!(offsets.len(), 3); // one leaf in class 0, two in class 1
+        for at in offsets {
+            let mut flipped = bytes.clone();
+            flipped[at] ^= 0xff;
+            assert!(
+                matches!(
+                    MulticlassGbmModel::from_bytes(&flipped),
+                    Err(ModelFileError::InvalidTag { offset, .. }) if offset == at
+                ),
+                "tag flip at {at} did not give InvalidTag at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_magic_gives_wrong_magic() {
+        let bytes = tiny_model().to_bytes();
+        let bad = patched(&bytes, 0, b"XXXX");
+        assert_eq!(
+            GbmModel::from_bytes(&bad).err(),
+            Some(ModelFileError::WrongMagic { found: *b"XXXX" })
+        );
+    }
+
+    #[test]
+    fn version_two_gives_unsupported_version() {
+        let bytes = tiny_model().to_bytes();
+        let bad = patched(&bytes, 4, &2u32.to_le_bytes());
+        assert_eq!(
+            GbmModel::from_bytes(&bad).err(),
+            Some(ModelFileError::UnsupportedVersion { found: 2 })
+        );
+    }
+
+    #[test]
+    fn length_field_mismatch_is_invalid_shape() {
+        let bytes = tiny_model().to_bytes();
+        let len = bytes.len() as u64;
+        let short = patched(&bytes, 8, &le_u64(len - 1));
+        assert!(matches!(
+            GbmModel::from_bytes(&short),
+            Err(ModelFileError::InvalidShape { offset: 8, .. })
+        ));
+        let long = patched(&bytes, 8, &le_u64(len + 5));
+        assert!(matches!(
+            GbmModel::from_bytes(&long),
+            Err(ModelFileError::InvalidShape { offset: 8, .. })
+        ));
+    }
+
+    #[test]
+    fn appended_bytes_are_trailing_bytes() {
+        let mut bytes = tiny_model().to_bytes();
+        bytes.extend_from_slice(&[0xab; 3]);
+        let len = bytes.len() as u64;
+        let bytes = patched(&bytes, 8, &le_u64(len)); // keep the header consistent
+        assert_eq!(
+            GbmModel::from_bytes(&bytes).err(),
+            Some(ModelFileError::TrailingBytes { count: 3 })
+        );
+    }
+
+    #[test]
+    fn a_short_body_gives_truncated_with_the_field_sizes() {
+        let mut bytes = tiny_model().to_bytes();
+        bytes.pop(); // the loss tag byte, the file's last field
+        let len = bytes.len() as u64;
+        let bytes = patched(&bytes, 8, &le_u64(len)); // keep the header consistent
+        assert_eq!(
+            GbmModel::from_bytes(&bytes).err(),
+            Some(ModelFileError::Truncated { needed: 1, have: 0 })
+        );
+    }
+
+    #[test]
+    fn multiclass_files_reject_bad_headers_and_trailing_bytes() {
+        let bytes = tiny_multiclass().to_bytes();
+        let bad = patched(&bytes, 0, b"nope");
+        assert!(matches!(
+            MulticlassGbmModel::from_bytes(&bad),
+            Err(ModelFileError::WrongMagic { .. })
+        ));
+
+        let mut long = bytes.clone();
+        long.extend_from_slice(&[0x00; 2]);
+        let long = patched(&long, 8, &le_u64(long.len() as u64));
+        assert_eq!(
+            MulticlassGbmModel::from_bytes(&long).err(),
+            Some(ModelFileError::TrailingBytes { count: 2 })
+        );
     }
 }
