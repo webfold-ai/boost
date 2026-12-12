@@ -12,7 +12,12 @@ categories = ["algorithms", "data-structures"]
 [dependencies]
 # The histogram is the counter face in `apeiron::map::hashtrinity` (`accumulate`), keyed by bin id.
 # boost expresses the leaf/split closed form THROUGH it; it does not re-roll a Vec-based histogram.
-apeiron = { git = "https://github.com/webfold-ai/apeiron", rev = "b101b156b0924af19a8fd40dfcd5ab1ab7343ca6" }
+# The rev is kept on the twin branch peewee/relational-links-pin2 of webfold-ai/apeiron#45
+# ("Link store"); the pull request's own branch is based on main, whose library does not
+# compile (src/gpu/nn/pool.rs). It adds `apeiron::map::hashtrinity::Links`, the per-edge
+# anchor-time cut the pquery training table reads its windows through. The pin moves to a main
+# revision after #45 merges and main compiles again.
+apeiron = { git = "https://github.com/webfold-ai/apeiron", rev = "0e0795d3fd1d2801f3b3815b8296e0acf6014f2d" }
 # A persistent work-stealing pool for the per-feature parallel sweep (bin_dataset_parallel,
 # best_feature_split): grow_tree calls best_feature_split at every tree node, and fresh OS threads per
 # call churn glibc malloc arenas (measured peak RSS 2.16 GB vs ~1.0 GB steady state on 1M x 100).

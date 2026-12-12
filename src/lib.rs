@@ -96,6 +96,8 @@ pub mod model_file;
 
 pub use model_file::ModelFileError;
 
+pub mod pquery;
+
 /// The per-row/per-bin `(Σgrad, Σhess)` ledger — a leaf's accumulated first- and second-order
 /// statistics. A commutative [`Monoid`]: folding rows in any order (any thread, any schedule)
 /// lands the same ledger — the streaming law's "certify once, read at any schedule"
