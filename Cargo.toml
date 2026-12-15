@@ -17,7 +17,7 @@ categories = ["algorithms", "data-structures"]
 # compile (src/gpu/nn/pool.rs). It adds `apeiron::map::hashtrinity::Links`, the per-edge
 # anchor-time cut the pquery training table reads its windows through. The pin moves to a main
 # revision after #45 merges and main compiles again.
-apeiron = { git = "https://github.com/webfold-ai/apeiron", rev = "0e0795d3fd1d2801f3b3815b8296e0acf6014f2d" }
+apeiron = { git = "https://github.com/webfold-ai/apeiron", tag = "v0.2.0" }
 # A persistent work-stealing pool for the per-feature parallel sweep (bin_dataset_parallel,
 # best_feature_split): grow_tree calls best_feature_split at every tree node, and fresh OS threads per
 # call churn glibc malloc arenas (measured peak RSS 2.16 GB vs ~1.0 GB steady state on 1M x 100).
