@@ -89,8 +89,8 @@
 
 use apeiron::map::hashtrinity::{Monoid, Regen, Table};
 
-pub mod quant;
 pub mod plan;
+pub mod quant;
 
 pub mod model_file;
 
@@ -491,15 +491,20 @@ pub fn fit_quantile_edges(col: &[f64], n_bins: u32) -> Vec<f64> {
 /// matching [`quantile_bin`]'s own convention.
 #[must_use]
 pub fn apply_quantile_edges(col: &[f64], edges: &[f64]) -> Vec<u32> {
-    col.iter()
-        .map(|&v| {
-            if v.is_nan() {
-                MISSING_BIN
-            } else {
-                edges.partition_point(|&e| e < v) as u32
-            }
-        })
-        .collect()
+    col.iter().map(|&v| quantile_edge_bin(v, edges)).collect()
+}
+
+/// Bin a single raw feature against already-fitted edges without allocating a
+/// one-element column. The same strict boundary and missing-value rule is
+/// shared by training and inference.
+#[must_use]
+#[inline]
+pub fn quantile_edge_bin(value: f64, edges: &[f64]) -> u32 {
+    if value.is_nan() {
+        MISSING_BIN
+    } else {
+        edges.partition_point(|&edge| edge < value) as u32
+    }
 }
 
 /// Bin one column — [`fit_quantile_edges`] then [`apply_quantile_edges`] against itself. Kept as
@@ -1604,6 +1609,21 @@ fn softmax(scores: &[f64]) -> Vec<f64> {
     exp.iter().map(|&e| e / sum).collect()
 }
 
+/// Reuse the owned score buffer as the probability output. Arithmetic and
+/// reduction order exactly match `softmax`; no approximation or change to
+/// fitted trees, logits, calibration or ordering.
+fn softmax_owned(mut scores: Vec<f64>) -> Vec<f64> {
+    let m = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for score in &mut scores {
+        *score = (*score - m).exp();
+    }
+    let sum: f64 = scores.iter().sum();
+    for probability in &mut scores {
+        *probability /= sum;
+    }
+    scores
+}
+
 impl MulticlassGbmModel {
     /// One row's K raw (pre-softmax) scores: `base_scores[k] + learning_rate * Σ_rounds trees[k].predict(row)`.
     #[must_use]
@@ -1622,7 +1642,7 @@ impl MulticlassGbmModel {
     /// through [`softmax`].
     #[must_use]
     pub fn predict_proba_row(&self, row_bins: &[u32]) -> Vec<f64> {
-        softmax(&self.predict_row(row_bins))
+        softmax_owned(self.predict_row(row_bins))
     }
 
     /// Hand-rolled serialization, [`GbmModel::to_bytes`]'s own shape repeated per class under
@@ -2599,5 +2619,56 @@ mod tests {
             MulticlassGbmModel::from_bytes(&long).err(),
             Some(ModelFileError::TrailingBytes { count: 2 })
         );
+    }
+}
+
+#[cfg(test)]
+mod inference_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_binning_is_bit_exact_at_edges_missing_and_infinity() {
+        let edges = [-2.0, 0.0, 0.0, 0.5, 1.0, 1.5];
+        let values = [
+            f64::NEG_INFINITY,
+            -3.0,
+            -2.0,
+            -0.0,
+            0.0,
+            0.1,
+            0.5,
+            1.0,
+            1.5,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let expected = [0, 0, 0, 1, 1, 3, 3, 4, 5, 6, MISSING_BIN];
+        assert_eq!(apply_quantile_edges(&values, &edges), expected);
+        for (&value, &expected) in values.iter().zip(&expected) {
+            assert_eq!(quantile_edge_bin(value, &edges), expected);
+        }
+    }
+
+    #[test]
+    fn owned_softmax_matches_reference_bits() {
+        for scores in [
+            vec![],
+            vec![0.0],
+            vec![0.0, 0.0, 0.0],
+            vec![-1000.0, 0.0, 1000.0],
+            vec![1.0, -0.5, 0.2, 10.0],
+            vec![-0.0, 0.0, -700.0],
+        ] {
+            assert_eq!(
+                softmax(&scores)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                softmax_owned(scores)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }
