@@ -1,0 +1,5 @@
+target/
+build/
+.env
+*.token
+training.json

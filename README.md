@@ -1,5 +1,7 @@
 # boost
 
+[Native owner-local advisory API and self-hosting](service/README.md) (input-dependent native inference; see qualification gates).
+
 ![boost](assets/social-card.png)
 
 The gradient-boosting leaf/split primitive as one closed-form fold, on `apeiron::map::hashtrinity`.

@@ -1,0 +1,103 @@
+# Operator example, do not apply with a mutable/unqualified image tag.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: boost-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: boost-api
+  template:
+    metadata:
+      labels:
+        app: boost-api
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: api
+        image: boost-api:local
+        ports:
+        - containerPort: 8787
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8787
+          periodSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8787
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: token
+          mountPath: /run/secrets
+          readOnly: true
+        - name: data
+          mountPath: /run/private
+          readOnly: true
+      volumes:
+      - name: token
+        secret:
+          secretName: boost-api-token
+          defaultMode: 0440
+          items:
+          - key: token
+            path: token
+      - name: data
+        secret:
+          secretName: boost-training-data
+          defaultMode: 0440
+          items:
+          - key: training.json
+            path: training.json
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: boost-api
+spec:
+  selector:
+    app: boost-api
+  ports:
+  - port: 8787
+    targetPort: 8787
+  type: ClusterIP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: boost-api
+spec:
+  podSelector:
+    matchLabels:
+      app: boost-api
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          boost-client: "true"
+    ports:
+    - protocol: TCP
+      port: 8787
+  egress: []
