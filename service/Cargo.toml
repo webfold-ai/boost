@@ -1,0 +1,21 @@
+[package]
+name = "boost-api"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Owner-provisioned bounded native advisory inference service"
+
+[workspace]
+
+[dependencies]
+boost = { path = ".." }
+apeiron = { version = "0.2.0", git = "https://github.com/webfold-ai/apeiron", tag = "v0.2.0" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+subtle = "=2.6.1"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt","macros","net","sync","time"] }
+
+[dev-dependencies]
+tower = { version = "=0.5.3", features = ["util"] }
